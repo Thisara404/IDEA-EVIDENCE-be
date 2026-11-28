@@ -7,3 +7,4 @@ out/
 *.log
 coverage/
 .DS_Store
+.env
