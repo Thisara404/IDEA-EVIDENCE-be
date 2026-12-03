@@ -3,6 +3,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AiModule } from './modules/ai/ai.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { ChatModule } from './modules/chat/chat.module';
 import { DecisionsModule } from './modules/decisions/decisions.module';
 import { EvidenceModule } from './modules/evidence/evidence.module';
 import { ExperimentsModule } from './modules/experiments/experiments.module';
@@ -37,6 +38,7 @@ import { ProjectsModule } from './modules/projects/projects.module';
     DecisionsModule,
     OnboardingModule,
     NotificationsModule,
+    ChatModule,
   ],
 })
 export class AppModule {}

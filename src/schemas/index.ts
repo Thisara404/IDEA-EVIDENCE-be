@@ -14,3 +14,4 @@ export * from './ai-interaction.schema';
 export * from './audit-event.schema';
 export * from './onboarding-survey.schema';
 export * from './email-notification-log.schema';
+export * from './chat-thread.schema';

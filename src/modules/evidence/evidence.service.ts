@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -12,9 +13,12 @@ import {
   Hypothesis,
   HypothesisDocument,
   HypothesisStatus,
+  IdeaProject,
+  IdeaProjectDocument,
   isOriginVerified,
 } from '../../schemas';
 import { ProjectsService } from '../projects/projects.service';
+import { createDefaultScorecardMap } from '../projects/scorecard-defaults';
 
 export interface CreateEvidenceDto {
   experimentId?: string;
@@ -50,6 +54,9 @@ export class EvidenceService {
     @InjectModel(Hypothesis.name)
     private readonly hypothesisModel: Model<HypothesisDocument>,
     private readonly projectsService: ProjectsService,
+    @Optional()
+    @InjectModel(IdeaProject.name)
+    private readonly projectModel?: Model<IdeaProjectDocument>,
   ) {}
 
   async listEvidence(
@@ -113,6 +120,25 @@ export class EvidenceService {
         this.evaluateHypothesisEvidence(project._id.toString(), hId),
       ),
     );
+
+    if (isVerifiedEvidence && this.projectModel) {
+      const targetParam =
+        dto.originType === 'quantitative_measurement' ? 'waitlist' : 'other_sig';
+      const nextMap = { ...(project.scorecard || createDefaultScorecardMap()) };
+      const readiness = { ...(nextMap.readiness || {}) };
+      const current = readiness[targetParam] || {
+        score: targetParam === 'waitlist' ? 1 : 3,
+        verified: false,
+      };
+      readiness[targetParam] = {
+        score: Math.min(5, (current.score || 0) + 1),
+        verified: true,
+      };
+      nextMap.readiness = readiness;
+      await this.projectModel
+        .updateOne({ _id: project._id }, { $set: { scorecard: nextMap } })
+        .exec();
+    }
 
     return {
       evidence,

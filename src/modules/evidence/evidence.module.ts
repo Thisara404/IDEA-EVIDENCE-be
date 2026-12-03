@@ -5,6 +5,8 @@ import {
   EvidenceSchema,
   Hypothesis,
   HypothesisSchema,
+  IdeaProject,
+  IdeaProjectSchema,
 } from '../../schemas';
 import { ProjectsModule } from '../projects/projects.module';
 import { EvidenceController } from './evidence.controller';
@@ -16,6 +18,7 @@ import { EvidenceService } from './evidence.service';
     MongooseModule.forFeature([
       { name: Evidence.name, schema: EvidenceSchema },
       { name: Hypothesis.name, schema: HypothesisSchema },
+      { name: IdeaProject.name, schema: IdeaProjectSchema },
     ]),
   ],
   controllers: [EvidenceController],

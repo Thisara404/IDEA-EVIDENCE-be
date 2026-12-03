@@ -48,6 +48,9 @@ export class IdeaProject {
 
   @Prop({ default: 1 })
   currentStep: number;
+
+  @Prop({ type: Object, default: {} })
+  scorecard: Record<string, Record<string, { score: number; verified: boolean }>>;
 }
 
 export const IdeaProjectSchema = SchemaFactory.createForClass(IdeaProject);

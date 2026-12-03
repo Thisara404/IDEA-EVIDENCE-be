@@ -17,6 +17,7 @@ import {
   ProjectsService,
   UpdateBriefDto,
   UpdateProjectDto,
+  UpdateScorecardParamDto,
 } from './projects.service';
 
 @UseGuards(JwtAuthGuard)
@@ -55,6 +56,15 @@ export class ProjectsController {
     @Body() dto: UpdateProjectDto,
   ) {
     return this.projectsService.updateProject(projectId, user.userId, dto);
+  }
+
+  @Patch(':projectId/scorecard')
+  updateScorecardParam(
+    @CurrentUser() user: RequestUser,
+    @Param('projectId') projectId: string,
+    @Body() dto: UpdateScorecardParamDto,
+  ) {
+    return this.projectsService.updateScorecardParam(projectId, user.userId, dto);
   }
 
   @Put(':projectId/brief')

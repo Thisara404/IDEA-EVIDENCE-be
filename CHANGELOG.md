@@ -2,6 +2,21 @@
 
 All notable changes to the NestJS backend (`/backend`) are documented in this file.
 
+## [0.3.0] - 2026-12-03 — Obsidian Prism: Persisted AI Chat, Survey Enhancements & 100% Scorecard
+
+### Added
+- **Persisted AI Discovery Chat (`ChatModule`)**:
+  - Added `ChatThread` schema and `ChatService` / `ChatController` (`/chat/threads`, `/chat/threads/:id`, `/chat/threads/:id/messages`, `/chat/threads/:id/cards/:messageId/apply`) with interactive `survey`, `risks`, and `evidence_tip` assistant cards and Gemini/deterministic fallback.
+- **100% Validation Scorecard (`ProjectsModule` & `DecisionsModule`)**:
+  - Added `scorecard` parameter storage on `IdeaProject` and `PATCH /projects/:projectId/scorecard` endpoint across 5 pillars and 20 weighted parameters (`totalPercent`, `verifiedPercent`, `selfAssessedPercent` always tallying to `100%`).
+  - Added `computeProjectScorecard` into `ProjectsService.listProjects` (`metrics.scorePercent`) and `DecisionsService.getProjectDashboard` (`scorecard`), plus automatic Readiness auto-boost in `EvidenceService.createEvidence` when verified real-world evidence is logged.
+- **Adaptive Onboarding Upgrades (`OnboardingModule`)**:
+  - Added `POST /onboarding/reset`, `POST /onboarding/custom-scenarios`, and deterministic `generateSystemWorkspaceName` helper for new idea workspaces.
+- **Tests**:
+  - Expanded `src/validation-rules.spec.ts` to 15 passing Jest tests covering `ChatService`, system workspace naming, 100% scorecard math, and parameter persistence.
+
+---
+
 ## [0.2.0] - 2026-11-28 — Phase 2: Google OAuth, Adaptive Survey & Drop-Off Email Engine
 
 ### Added

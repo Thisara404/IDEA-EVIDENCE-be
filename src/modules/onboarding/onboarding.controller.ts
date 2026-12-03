@@ -63,4 +63,22 @@ export class OnboardingController {
   importQuestions(@Body() body: { nodes: SurveyQuestionNode[] }) {
     return this.onboardingService.importCustomQuestionTree(body.nodes);
   }
+
+  @Post('reset')
+  resetSurvey(
+    @CurrentUser() user: RequestUser,
+    @Body() body: { initialPrompt?: string },
+  ) {
+    return this.onboardingService.resetSurvey(user.userId, body.initialPrompt);
+  }
+
+  @Post('custom-scenarios')
+  generateCustomScenarios(
+    @Body() body: { questionId: string; customInput: string },
+  ) {
+    return this.onboardingService.generateCustomScenarios(
+      body.questionId,
+      body.customInput,
+    );
+  }
 }

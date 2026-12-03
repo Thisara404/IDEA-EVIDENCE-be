@@ -7,6 +7,12 @@ import { HypothesesService } from './modules/hypotheses/hypotheses.service';
 import { DropoffEmailService } from './modules/notifications/dropoff-email.service';
 import { OnboardingService } from './modules/onboarding/onboarding.service';
 import { ProjectsService } from './modules/projects/projects.service';
+import {
+  computeProjectScorecard,
+  createDefaultScorecardMap,
+} from './modules/projects/scorecard-defaults';
+import { AuthService } from './modules/auth/auth.service';
+import { ChatService } from './modules/chat/chat.service';
 import { computeRiskScore, isOriginVerified } from './schemas';
 
 describe('Startup Idea Validation Platform — Business Rules & Requirements Suite', () => {
@@ -370,6 +376,12 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
         findOne: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue(surveyDoc),
         }),
+        findOneAndUpdate: jest.fn().mockImplementation((_filter, update) => {
+          if (update?.$set) {
+            Object.assign(surveyDoc, update.$set);
+          }
+          return { exec: jest.fn().mockResolvedValue(surveyDoc) };
+        }),
       };
       const mockUserModel: any = {
         findByIdAndUpdate: jest.fn().mockReturnValue({
@@ -409,6 +421,15 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
         true,
       );
       expect(minimizedState.isMinimizedToCorner).toBe(true);
+
+      // Atomic reset should clear error-prone version checks and restore initial node
+      const resetState = await onboardingService.resetSurvey(ownerId, 'Fresh idea');
+      expect(resetState.currentQuestionId).toBe('founder_starting_point');
+      expect(mockSurveyModel.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.any(Object),
+        expect.objectContaining({ upsert: true }),
+      );
     });
 
     it('detects mid-process drop-offs and dispatches a personalized resume email log', async () => {
@@ -463,6 +484,213 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
           completionPercentage: 45,
         }),
       );
+    });
+  });
+
+  describe('Pass 2: Persisted ChatService & System Workspace Naming', () => {
+    it('derives a clean system workspace name and generates contextual coach replies', async () => {
+      const onboardingService = new OnboardingService(
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+      const named = onboardingService.generateSystemWorkspaceName(
+        'Voice CRM for solo contractors',
+      );
+      expect(named.shortName).toBe('QuotePulse');
+      expect(named.fullName).toContain('QuotePulse');
+
+      const persistedDoc: any = {
+        _id: new Types.ObjectId(),
+        userId: new Types.ObjectId(ownerId),
+        isPinned: false,
+        isArchived: false,
+        messages: [
+          { id: 'u_1', role: 'user', text: 'First question', createdAt: new Date() },
+          { id: 'ai_1', role: 'ai', text: 'Coach answer', createdAt: new Date() },
+        ],
+        save: jest.fn().mockResolvedValue(true),
+      };
+
+      const mockThreadModel: any = {
+        create: jest.fn().mockImplementation((doc) => Promise.resolve(doc)),
+        findById: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(persistedDoc),
+        }),
+        findByIdAndUpdate: jest.fn().mockImplementation((_id, update) => {
+          if (update?.$pull?.messages?.id) {
+            persistedDoc.messages = persistedDoc.messages.filter(
+              (m: any) => m.id !== update.$pull.messages.id,
+            );
+          }
+          return { exec: jest.fn().mockResolvedValue(persistedDoc) };
+        }),
+      };
+      const chatService = new ChatService(
+        mockThreadModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { get: jest.fn(() => '') } as any,
+      );
+
+      const createdThread = await chatService.createThread(ownerId, {
+        initialPrompt: 'Voice CRM for solo contractors',
+      });
+      expect(createdThread.messages.length).toBe(2);
+      expect(createdThread.messages[1].card?.type).toBe('survey');
+
+      const pinned = await chatService.updateThread(
+        persistedDoc._id.toString(),
+        ownerId,
+        { isPinned: true },
+      );
+      expect(pinned.isPinned).toBe(true);
+      expect(pinned.isArchived).toBe(false);
+
+      const archived = await chatService.updateThread(
+        persistedDoc._id.toString(),
+        ownerId,
+        { isArchived: true },
+      );
+      expect(archived.isArchived).toBe(true);
+      expect(archived.isPinned).toBe(false);
+
+      const afterMsgDelete = await chatService.deleteMessage(
+        persistedDoc._id.toString(),
+        'u_1',
+        ownerId,
+      );
+      expect(afterMsgDelete?.messages).toHaveLength(1);
+      expect(afterMsgDelete?.messages[0].id).toBe('ai_1');
+
+      await expect(
+        chatService.getThread(new Types.ObjectId().toString(), otherUserId),
+      ).rejects.toThrow(ForbiddenException);
+    });
+  });
+
+  describe('Pass 3: 100% Validation Scorecard & Parameter Updates', () => {
+    it('computes totalPercent, verifiedPercent, and selfAssessedPercent tallying cleanly to 100%', () => {
+      const defaults = createDefaultScorecardMap();
+      const computed = computeProjectScorecard(defaults);
+      expect(computed.dimensions).toHaveLength(5);
+      expect(computed.totalPercent).toBeLessThanOrEqual(100);
+      expect(computed.verifiedPercent + computed.selfAssessedPercent).toBe(
+        computed.totalPercent,
+      );
+      expect(computed.weakestDim.key).toBe('readiness');
+      expect(computed.bestBooster.upsidePercent).toBeGreaterThan(0);
+    });
+
+    it('clamps and persists scorecard parameter updates via ProjectsService.updateScorecardParam', async () => {
+      const projectDoc: any = {
+        _id: projectId,
+        ownerId: new Types.ObjectId(ownerId),
+        scorecard: createDefaultScorecardMap(),
+        markModified: jest.fn(),
+        save: jest.fn().mockResolvedValue(true),
+      };
+      const mockProjectModel: any = {
+        findById: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(projectDoc),
+        }),
+      };
+
+      const projectsService = new ProjectsService(
+        mockProjectModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+
+      const updated = await projectsService.updateScorecardParam(
+        projectId.toString(),
+        ownerId,
+        { dimensionKey: 'readiness', paramId: 'waitlist', score: 99, verified: true },
+      );
+
+      expect(updated.updatedParam.score).toBe(5);
+      expect(updated.updatedParam.verified).toBe(true);
+      expect(updated.scorecard.totalPercent).toBe(71);
+      expect(projectDoc.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('Profile Completion & Extended Founder Profile', () => {
+    it('persists avatarUrl and founder background fields and computes profileCompletionPercent', async () => {
+      const userDoc: any = {
+        _id: new Types.ObjectId(ownerId),
+        email: 'founder@example.com',
+        name: 'Thisara Dasun',
+        role: 'founder',
+        authProvider: 'google',
+        avatarUrl: '',
+        save: jest.fn().mockResolvedValue(true),
+      };
+      const profileDoc: any = {
+        userId: userDoc._id,
+        experienceMode: 'beginner',
+        careerRole: '',
+        company: '',
+        phoneNumber: '',
+        address: '',
+        domain: '',
+        educationBackground: '',
+        pastProjects: '',
+      };
+
+      const mockUserModel: any = {
+        findById: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(userDoc),
+        }),
+      };
+      const mockProfileModel: any = {
+        findOneAndUpdate: jest.fn().mockImplementation((_f, update) => {
+          Object.assign(profileDoc, update.$set);
+          return {
+            exec: jest.fn().mockResolvedValue({
+              ...profileDoc,
+              toObject: () => ({ ...profileDoc }),
+            }),
+          };
+        }),
+      };
+
+      const authService = new AuthService(
+        mockUserModel,
+        mockProfileModel,
+        { signAsync: jest.fn() } as any,
+        { get: jest.fn(() => '') } as any,
+      );
+
+      const res = await authService.updateProfile(ownerId, {
+        avatarUrl: 'https://lh3.googleusercontent.com/a/photo',
+        careerRole: 'Founder & Product Architect',
+        company: 'YourLab',
+        phoneNumber: '+94 77 123 4567',
+        address: 'Colombo, Sri Lanka',
+        domain: 'B2B SaaS & AI',
+        educationBackground: 'BSc Computer Science',
+        pastProjects: 'QuotePulse, FieldSync',
+        profileCompleted: true,
+      });
+
+      expect(res.user.avatarUrl).toBe('https://lh3.googleusercontent.com/a/photo');
+      expect(res.profile.profileCompletionPercent).toBe(100);
+      expect(res.profile.careerRole).toBe('Founder & Product Architect');
+      expect(userDoc.save).toHaveBeenCalled();
     });
   });
 });

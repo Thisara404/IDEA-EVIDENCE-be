@@ -17,6 +17,7 @@ import {
   ValidationDecisionDocument,
 } from '../../schemas';
 import { ProjectsService } from '../projects/projects.service';
+import { computeProjectScorecard } from '../projects/scorecard-defaults';
 
 export interface RecordDecisionDto {
   outcome: DecisionOutcome;
@@ -109,6 +110,7 @@ export class DecisionsService {
     return {
       project,
       brief,
+      scorecard: computeProjectScorecard(project.scorecard),
       progressSummary: {
         totalHypotheses: hypotheses.length,
         statusCounts,

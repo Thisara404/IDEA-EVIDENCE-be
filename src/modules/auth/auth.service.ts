@@ -41,9 +41,21 @@ export interface GoogleLoginDto {
 
 export interface UpdateProfileDto {
   name?: string;
+  avatarUrl?: string;
   experienceMode?: ExperienceMode;
   founderGoals?: string[];
   industryBackground?: string;
+  careerRole?: string;
+  company?: string;
+  phoneNumber?: string;
+  address?: string;
+  domain?: string;
+  educationBackground?: string;
+  pastProjects?: string;
+  yearsExperience?: string;
+  linkedinOrWebsite?: string;
+  profileCompleted?: boolean;
+  profilePromptDismissed?: boolean;
   onboardingCompleted?: boolean;
   currentProcessStage?: string;
 }
@@ -134,7 +146,7 @@ export class AuthService {
     const tokens = await this.issueTokens(user);
     return {
       user: this.sanitizeUser(user),
-      profile,
+      profile: this.formatProfile(user, profile),
       ...tokens,
     };
   }
@@ -170,7 +182,7 @@ export class AuthService {
     const tokens = await this.issueTokens(user);
     return {
       user: this.sanitizeUser(user),
-      profile,
+      profile: this.formatProfile(user, profile),
       ...tokens,
     };
   }
@@ -202,7 +214,7 @@ export class AuthService {
     const tokens = await this.issueTokens(user);
     return {
       user: this.sanitizeUser(user),
-      profile,
+      profile: this.formatProfile(user, profile),
       ...tokens,
     };
   }
@@ -222,7 +234,7 @@ export class AuthService {
     }
     return {
       user: this.sanitizeUser(user),
-      profile,
+      profile: this.formatProfile(user, profile),
     };
   }
 
@@ -231,13 +243,25 @@ export class AuthService {
     if (!user) {
       throw new UnauthorizedException('User not found');
     }
-    if (dto.name) {
+    let userModified = false;
+    if (dto.name?.trim()) {
       user.name = dto.name.trim();
+      userModified = true;
+    }
+    if (typeof dto.avatarUrl === 'string') {
+      if (dto.avatarUrl.length > 300000) {
+        throw new BadRequestException(
+          'Profile picture payload is too large (max 300KB)',
+        );
+      }
+      user.avatarUrl = dto.avatarUrl.trim();
+      userModified = true;
     }
     if (dto.currentProcessStage) {
       user.currentProcessStage = dto.currentProcessStage;
+      userModified = true;
     }
-    if (dto.name || dto.currentProcessStage) {
+    if (userModified) {
       await user.save();
     }
 
@@ -248,8 +272,39 @@ export class AuthService {
     if (Array.isArray(dto.founderGoals)) {
       updateFields.founderGoals = dto.founderGoals;
     }
-    if (typeof dto.industryBackground === 'string') {
-      updateFields.industryBackground = dto.industryBackground;
+    const stringFields: Array<
+      | 'industryBackground'
+      | 'careerRole'
+      | 'company'
+      | 'phoneNumber'
+      | 'address'
+      | 'domain'
+      | 'educationBackground'
+      | 'pastProjects'
+      | 'yearsExperience'
+      | 'linkedinOrWebsite'
+    > = [
+      'industryBackground',
+      'careerRole',
+      'company',
+      'phoneNumber',
+      'address',
+      'domain',
+      'educationBackground',
+      'pastProjects',
+      'yearsExperience',
+      'linkedinOrWebsite',
+    ];
+    for (const key of stringFields) {
+      if (typeof dto[key] === 'string') {
+        updateFields[key] = dto[key].trim();
+      }
+    }
+    if (typeof dto.profileCompleted === 'boolean') {
+      updateFields.profileCompleted = dto.profileCompleted;
+    }
+    if (typeof dto.profilePromptDismissed === 'boolean') {
+      updateFields.profilePromptDismissed = dto.profilePromptDismissed;
     }
     if (typeof dto.onboardingCompleted === 'boolean') {
       updateFields.onboardingCompleted = dto.onboardingCompleted;
@@ -265,7 +320,35 @@ export class AuthService {
 
     return {
       user: this.sanitizeUser(user),
-      profile,
+      profile: this.formatProfile(user, profile),
+    };
+  }
+
+  private formatProfile(user: UserDocument, profile: FounderProfileDocument) {
+    const raw =
+      typeof (profile as any).toObject === 'function'
+        ? (profile as any).toObject()
+        : { ...profile };
+
+    const checks = [
+      Boolean(user.name?.trim()),
+      Boolean(user.avatarUrl?.trim()),
+      Boolean(raw.careerRole?.trim()),
+      Boolean(raw.company?.trim()),
+      Boolean(raw.phoneNumber?.trim()),
+      Boolean(raw.address?.trim()),
+      Boolean(raw.domain?.trim() || raw.industryBackground?.trim()),
+      Boolean(raw.educationBackground?.trim()),
+      Boolean(raw.pastProjects?.trim()),
+    ];
+    const filled = checks.filter(Boolean).length;
+    const profileCompletionPercent = Math.round(
+      (filled / checks.length) * 100,
+    );
+
+    return {
+      ...raw,
+      profileCompletionPercent,
     };
   }
 

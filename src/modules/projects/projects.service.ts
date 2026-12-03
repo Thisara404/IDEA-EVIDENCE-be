@@ -31,6 +31,11 @@ import {
   ValidationDecision,
   ValidationDecisionDocument,
 } from '../../schemas';
+import {
+  computeProjectScorecard,
+  createDefaultScorecardMap,
+  SCORECARD_DEFINITIONS,
+} from './scorecard-defaults';
 
 export interface CreateProjectDto {
   title: string;
@@ -53,6 +58,13 @@ export interface UpdateProjectDto {
   stage?: DevelopmentStage;
   status?: 'active' | 'archived';
   currentStep?: number;
+}
+
+export interface UpdateScorecardParamDto {
+  dimensionKey: string;
+  paramId: string;
+  score: number;
+  verified?: boolean;
 }
 
 export interface UpdateBriefDto {
@@ -128,6 +140,10 @@ export class ProjectsService {
           (h) => h.riskScore >= 6 && (h.status === 'untested' || h.status === 'testing'),
         ).length;
         const verifiedEvidenceCount = evidence.filter((e) => e.isVerifiedEvidence).length;
+        const completedExperiments = experiments.filter((e) => e.status === 'completed').length;
+
+        const computed = computeProjectScorecard(project.scorecard);
+        const scorePercent = computed.totalPercent;
 
         return {
           ...project.toObject(),
@@ -136,10 +152,11 @@ export class ProjectsService {
             supportedHypotheses: supportedCount,
             criticalUnresolvedRisks: criticalUntested,
             totalExperiments: experiments.length,
-            completedExperiments: experiments.filter((e) => e.status === 'completed').length,
+            completedExperiments,
             totalEvidence: evidence.length,
             verifiedEvidence: verifiedEvidenceCount,
             latestDecision: decisions[0]?.outcome || null,
+            scorePercent,
           },
         };
       }),
@@ -166,6 +183,7 @@ export class ProjectsService {
       stage: dto.stage || 'idea',
       status: 'active',
       currentStep: 1,
+      scorecard: createDefaultScorecardMap(),
     });
 
     const brief = await this.briefModel.create({
@@ -208,6 +226,58 @@ export class ProjectsService {
 
     await project.save();
     return project;
+  }
+
+  async updateScorecardParam(
+    projectId: string,
+    userId: string,
+    dto: UpdateScorecardParamDto,
+  ) {
+    const project = await this.verifyProjectOwnership(projectId, userId);
+    const dim = SCORECARD_DEFINITIONS.find((d) => d.key === dto.dimensionKey);
+    if (!dim) {
+      throw new BadRequestException('Invalid scorecard dimension key');
+    }
+    const param = dim.params.find((p) => p.id === dto.paramId);
+    if (!param) {
+      throw new BadRequestException('Invalid scorecard parameter id');
+    }
+
+    const defaults = createDefaultScorecardMap();
+    const rawMap = project.scorecard || {};
+    const nextMap: Record<string, Record<string, { score: number; verified: boolean }>> = {};
+    for (const d of SCORECARD_DEFINITIONS) {
+      nextMap[d.key] = {
+        ...(defaults[d.key] || {}),
+        ...(rawMap[d.key] || {}),
+      };
+    }
+
+    const existingDim = { ...(nextMap[dim.key] || {}) };
+    const prevEntry = existingDim[param.id] || {
+      score: param.score,
+      verified: param.verified,
+    };
+
+    const clampedScore = Math.max(0, Math.min(param.max, Math.round(dto.score)));
+    existingDim[param.id] = {
+      score: clampedScore,
+      verified:
+        typeof dto.verified === 'boolean' ? dto.verified : prevEntry.verified,
+    };
+    nextMap[dim.key] = existingDim;
+    project.scorecard = nextMap;
+    project.markModified('scorecard');
+    await project.save();
+
+    return {
+      scorecard: computeProjectScorecard(project.scorecard),
+      updatedParam: {
+        dimensionKey: dim.key,
+        paramId: param.id,
+        ...existingDim[param.id],
+      },
+    };
   }
 
   async updateBrief(projectId: string, userId: string, dto: UpdateBriefDto) {

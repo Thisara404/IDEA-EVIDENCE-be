@@ -262,15 +262,26 @@ export class OnboardingService {
 
   async toggleMinimizeToCorner(userId: string, minimized: boolean) {
     const uObjId = new Types.ObjectId(userId);
-    let survey = await this.surveyModel.findOne({ userId: uObjId }).exec();
+    let survey = await this.surveyModel
+      .findOneAndUpdate(
+        { userId: uObjId },
+        { $set: { isMinimizedToCorner: minimized, lastActiveAt: new Date() } },
+        { new: true },
+      )
+      .exec();
+
     if (!survey) {
       await this.getOrCreateState(userId);
-      survey = await this.surveyModel.findOne({ userId: uObjId }).exec();
+      survey = await this.surveyModel
+        .findOneAndUpdate(
+          { userId: uObjId },
+          { $set: { isMinimizedToCorner: minimized, lastActiveAt: new Date() } },
+          { new: true },
+        )
+        .exec();
     }
+
     if (survey) {
-      survey.isMinimizedToCorner = minimized;
-      survey.lastActiveAt = new Date();
-      await survey.save();
       await this.userModel
         .findByIdAndUpdate(uObjId, {
           $set: {
@@ -300,6 +311,123 @@ export class OnboardingService {
         ...this.customNodesOverlay,
       }),
     };
+  }
+
+  async resetSurvey(userId: string, initialPrompt?: string) {
+    const uObjId = new Types.ObjectId(userId);
+    const clean = (initialPrompt || '').trim();
+    const dynamicContext = this.extractTopicAndAudience(clean);
+
+    const setPayload: Record<string, any> = {
+      status: 'in_progress',
+      isMinimizedToCorner: false,
+      currentQuestionId: 'founder_starting_point',
+      visitedNodeHistory: ['founder_starting_point'],
+      currentStepIndex: 1,
+      estimatedTotalSteps: 11,
+      completionPercentage: 8,
+      answers: [],
+      dynamicContext,
+      synthesizedMission: '',
+      dropOffEmailStatus: 'none',
+      lastActiveAt: new Date(),
+    };
+
+    const setOnInsertPayload: Record<string, any> = {
+      userId: uObjId,
+    };
+
+    if (clean) {
+      setPayload.initialChatPrompt = clean;
+    } else {
+      setOnInsertPayload.initialChatPrompt = '';
+    }
+
+    const survey = await this.surveyModel
+      .findOneAndUpdate(
+        { userId: uObjId },
+        {
+          $set: setPayload,
+          $unset: { projectId: '' },
+          $setOnInsert: setOnInsertPayload,
+        },
+        { new: true, upsert: true, setDefaultsOnInsert: true },
+      )
+      .exec();
+
+    return this.formatSurveyResponse(survey);
+  }
+
+  generateCustomScenarios(questionId: string, customInput: string) {
+    const clean = (customInput || '').trim();
+    const snippet = clean.length > 48 ? clean.slice(0, 45) + '...' : clean;
+    return {
+      questionId,
+      customInput: clean,
+      scenarios: [
+        {
+          id: 'scenario_pain_urgent',
+          number: 1,
+          title: `Urgent recurring pain around "${snippet}"`,
+          subtitle: 'Customers hit this bottleneck weekly and lose time or revenue',
+        },
+        {
+          id: 'scenario_niche_segment',
+          number: 2,
+          title: `Focused niche workflow for "${snippet}"`,
+          subtitle: 'A specific early-adopter segment is underserved by generic tools',
+        },
+        {
+          id: 'scenario_paid_pilot',
+          number: 3,
+          title: `Direct paid pilot test for "${snippet}"`,
+          subtitle: 'Validate willingness to pay before building automation',
+        },
+      ],
+    };
+  }
+
+  generateSystemWorkspaceName(ideaText: string): {
+    shortName: string;
+    fullName: string;
+  } {
+    const clean = (ideaText || '').trim();
+    const low = clean.toLowerCase();
+    if (low.includes('cold brew') || low.includes('coffee')) {
+      return {
+        shortName: 'BrewLoop',
+        fullName: 'BrewLoop — Local Cold Brew Refills',
+      };
+    }
+    if (low.includes('dental') || low.includes('clinic')) {
+      return {
+        shortName: 'DentFlow',
+        fullName: 'DentFlow — Clinic Inventory Tracker',
+      };
+    }
+    if (
+      low.includes('voice') ||
+      low.includes('contractor') ||
+      low.includes('electrician')
+    ) {
+      return {
+        shortName: 'QuotePulse',
+        fullName: 'QuotePulse — Voice CRM for Contractors',
+      };
+    }
+    const words = clean
+      .replace(/[^a-zA-Z0-9 ]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 3);
+    const base = words[0]
+      ? words[0][0].toUpperCase() + words[0].slice(1, 9).toLowerCase()
+      : 'Venture';
+    const shortName = `${base}Lab`;
+    const subtitle =
+      clean.length > 42
+        ? clean.slice(0, 42).trim() + '...'
+        : clean || 'New Validation Workspace';
+    return { shortName, fullName: `${shortName} — ${subtitle}` };
   }
 
   private async completeSurveyAndBuildWorkspace(
@@ -337,8 +465,10 @@ export class OnboardingService {
 
     const synthesizedMission = `We have what we need. Your validation phases are ready — built around "${targetGoal.toLowerCase()}" for your ${category.replace('_', ' ')} helping ${targetCustomer}.`;
 
-    const title =
-      ideaTopic.length > 65 ? ideaTopic.slice(0, 62) + '...' : ideaTopic;
+    const named = this.generateSystemWorkspaceName(
+      survey.initialChatPrompt || ideaTopic,
+    );
+    const title = named.fullName;
 
     const project = await this.projectModel.create({
       ownerId: uObjId,

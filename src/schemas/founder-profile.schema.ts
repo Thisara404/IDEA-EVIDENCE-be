@@ -18,6 +18,39 @@ export class FounderProfile {
   @Prop({ default: '' })
   industryBackground: string;
 
+  @Prop({ default: '' })
+  careerRole: string;
+
+  @Prop({ default: '' })
+  company: string;
+
+  @Prop({ default: '' })
+  phoneNumber: string;
+
+  @Prop({ default: '' })
+  address: string;
+
+  @Prop({ default: '' })
+  domain: string;
+
+  @Prop({ default: '' })
+  educationBackground: string;
+
+  @Prop({ default: '' })
+  pastProjects: string;
+
+  @Prop({ default: '' })
+  yearsExperience: string;
+
+  @Prop({ default: '' })
+  linkedinOrWebsite: string;
+
+  @Prop({ default: false })
+  profileCompleted: boolean;
+
+  @Prop({ default: false })
+  profilePromptDismissed: boolean;
+
   @Prop({ default: true })
   onboardingCompleted: boolean;
 }
