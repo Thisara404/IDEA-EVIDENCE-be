@@ -61,13 +61,15 @@ export class ChatController {
     return this.chatService.sendMessage(threadId, user.userId, dto);
   }
 
-  @Patch('threads/:threadId/cards/:messageId/apply')
-  markCardApplied(
+  /** Executes an approval card proposed by the coach agent (server-side payload only). */
+  @Post('threads/:threadId/messages/:messageId/cards/:cardId/apply')
+  applyCard(
     @CurrentUser() user: RequestUser,
     @Param('threadId') threadId: string,
     @Param('messageId') messageId: string,
+    @Param('cardId') cardId: string,
   ) {
-    return this.chatService.markCardApplied(threadId, messageId, user.userId);
+    return this.chatService.applyCard(threadId, messageId, cardId, user.userId);
   }
 
   @Delete('threads/:threadId/messages/:messageId')

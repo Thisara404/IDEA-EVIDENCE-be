@@ -10,9 +10,22 @@ import { ProjectsService } from './modules/projects/projects.service';
 import {
   computeProjectScorecard,
   createDefaultScorecardMap,
+  getClarityVerdict,
 } from './modules/projects/scorecard-defaults';
 import { AuthService } from './modules/auth/auth.service';
 import { ChatService } from './modules/chat/chat.service';
+import {
+  buildHistoryContents,
+  CoachAgentService,
+  MAX_TOOL_STEPS,
+  sanitizeCoachText,
+} from './modules/chat/agent/coach-agent.service';
+import {
+  CoachToolContext,
+  CoachToolsService,
+  MAX_PROPOSALS_PER_TURN,
+} from './modules/chat/agent/coach-tools.service';
+import { AdminGuard } from './common/admin.guard';
 import { computeRiskScore, isOriginVerified } from './schemas';
 
 describe('Startup Idea Validation Platform — Business Rules & Requirements Suite', () => {
@@ -517,7 +530,13 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       };
 
       const mockThreadModel: any = {
-        create: jest.fn().mockImplementation((doc) => Promise.resolve(doc)),
+        create: jest.fn().mockImplementation((doc) =>
+          Promise.resolve({
+            ...doc,
+            _id: new Types.ObjectId(),
+            save: jest.fn().mockResolvedValue(true),
+          }),
+        ),
         findById: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue(persistedDoc),
         }),
@@ -530,20 +549,32 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
           return { exec: jest.fn().mockResolvedValue(persistedDoc) };
         }),
       };
+      // No project is owned by this founder, so any explicit workspace attach must be refused.
+      const mockProjectModel: any = {
+        findOne: jest.fn().mockReturnValue({
+          select: () => ({ exec: jest.fn().mockResolvedValue(null) }),
+        }),
+      };
       const chatService = new ChatService(
         mockThreadModel,
+        mockProjectModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        { create: jest.fn().mockResolvedValue(true) } as any,
+        { isAvailable: false } as any,
         {} as any,
         {} as any,
         {} as any,
         {} as any,
-        { get: jest.fn(() => '') } as any,
       );
 
       const createdThread = await chatService.createThread(ownerId, {
         initialPrompt: 'Voice CRM for solo contractors',
       });
       expect(createdThread.messages.length).toBe(2);
-      expect(createdThread.messages[1].card?.type).toBe('survey');
+      expect(createdThread.messages[1].cards?.[0]?.type).toBe('survey');
+      expect(createdThread.messages[1].provider).toBe('deterministic_fallback');
 
       const pinned = await chatService.updateThread(
         persistedDoc._id.toString(),
@@ -560,6 +591,18 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       );
       expect(archived.isArchived).toBe(true);
       expect(archived.isPinned).toBe(false);
+
+      // Attaching a workspace the founder does not own fails loudly; null detaches.
+      await expect(
+        chatService.updateThread(persistedDoc._id.toString(), ownerId, {
+          mentionProjectId: new Types.ObjectId().toString(),
+        }),
+      ).rejects.toThrow('Workspace not found');
+      persistedDoc.mentionProjectId = new Types.ObjectId();
+      const detached = await chatService.updateThread(persistedDoc._id.toString(), ownerId, {
+        mentionProjectId: null,
+      });
+      expect(detached.mentionProjectId).toBeUndefined();
 
       const afterMsgDelete = await chatService.deleteMessage(
         persistedDoc._id.toString(),
@@ -691,6 +734,510 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       expect(res.profile.profileCompletionPercent).toBe(100);
       expect(res.profile.careerRole).toBe('Founder & Product Architect');
       expect(userDoc.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('Coach Agent: Gemini tool loop, guardrails & approval cards', () => {
+    const usage = { promptTokens: 1, outputTokens: 1, totalTokens: 2 };
+
+    const makeToolsService = (overrides: Record<string, any> = {}) => {
+      const projectsService: any = overrides.projectsService || {
+        verifyProjectOwnership: jest.fn().mockResolvedValue({ _id: projectId, scorecard: {} }),
+        listProjects: jest.fn().mockResolvedValue([]),
+      };
+      const hypothesesService: any = overrides.hypothesesService || {
+        listHypotheses: jest.fn().mockResolvedValue([]),
+      };
+      const evidenceService: any = overrides.evidenceService || {
+        listEvidence: jest.fn(),
+        evaluateHypothesisForUser: jest.fn(),
+        createEvidence: jest.fn(),
+      };
+      const hypothesisModel: any = overrides.hypothesisModel || {
+        find: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue([{ _id: hypothesisId }]),
+        }),
+        countDocuments: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(1) }),
+      };
+      const evidenceModel: any = {
+        countDocuments: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(0) }),
+      };
+      const service = new CoachToolsService(
+        projectsService,
+        hypothesesService,
+        {} as any,
+        evidenceService,
+        {} as any,
+        hypothesisModel,
+        evidenceModel,
+      );
+      return { service, projectsService, hypothesesService, evidenceService };
+    };
+
+    const makeCtx = (extra: Partial<CoachToolContext> = {}): CoachToolContext => ({
+      userId: ownerId,
+      threadId: 'thread_1',
+      defaultProjectId: projectId.toString(),
+      founderMessages: [],
+      proposals: [],
+      templates: [
+        { slug: 'customer_interview', name: 'Customer Interview', bestForDimensions: ['desirability'] },
+      ],
+      ...extra,
+    });
+
+    const emptyTemplateModel: any = {
+      find: jest.fn().mockReturnValue({
+        select: jest.fn().mockReturnValue({
+          sort: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+        }),
+      }),
+    };
+
+    it('runs a multi-step Gemini function-calling loop, echoing thought signatures and call ids', async () => {
+      const { service, hypothesesService } = makeToolsService({
+        hypothesesService: {
+          listHypotheses: jest.fn().mockResolvedValue([
+            {
+              _id: hypothesisId,
+              statement: 'Clinic managers reorder supplies weekly by phone',
+              dimension: 'desirability',
+              impact: 'high',
+              uncertainty: 'high',
+              riskScore: 9,
+              status: 'untested',
+              origin: 'ai_suggested',
+              evidenceSummary: { verifiedCount: 0, unverifiedCount: 0 },
+            },
+          ]),
+        },
+      });
+      jest.spyOn(service, 'buildWorkspaceSnapshot').mockResolvedValue({
+        projectId: projectId.toString(),
+        label: '@DentFlow · 0 verified',
+        text: 'Workspace: DentFlow',
+      });
+      const generateContent = jest
+        .fn()
+        .mockResolvedValueOnce({
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: { id: 'call_1', name: 'list_hypotheses', args: {} },
+                thoughtSignature: 'sig-abc',
+              },
+            ],
+          },
+          usage,
+        })
+        .mockResolvedValueOnce({
+          content: {
+            role: 'model',
+            parts: [{ text: '**Riskiest:** weekly reorders.\n* Interview 5 clinic managers.' }],
+          },
+          usage,
+        });
+      const agent = new CoachAgentService(
+        { isConfigured: true, modelName: 'gemini-test', generateContent } as any,
+        service,
+        emptyTemplateModel,
+      );
+
+      const out = await agent.run({
+        userId: ownerId,
+        threadId: 'thread_1',
+        mode: 'Challenge',
+        history: [],
+        userText: 'What is my riskiest assumption?',
+        attachedProjectId: projectId.toString(),
+      });
+
+      expect(generateContent).toHaveBeenCalledTimes(2);
+      const contents = generateContent.mock.calls[1][0].contents;
+      expect(contents[1].parts[0].thoughtSignature).toBe('sig-abc');
+      expect(contents[2].parts[0].functionResponse).toEqual(
+        expect.objectContaining({ id: 'call_1', name: 'list_hypotheses' }),
+      );
+      expect(
+        contents[2].parts[0].functionResponse.response.hypotheses[0].hypothesisId,
+      ).toBe(hypothesisId.toString());
+      expect(hypothesesService.listHypotheses).toHaveBeenCalledWith(projectId.toString(), ownerId);
+      expect(out.text).toBe('Riskiest: weekly reorders.\n- Interview 5 clinic managers.');
+      expect(out.toolTrace).toEqual([expect.objectContaining({ name: 'list_hypotheses', ok: true })]);
+      expect(out.contextUsed).toBe('@DentFlow · 0 verified');
+      expect(out.usage.totalTokens).toBe(4);
+    });
+
+    it('forces a plain-text answer once the tool step budget is exhausted', async () => {
+      const { service } = makeToolsService();
+      const generateContent = jest.fn().mockImplementation((req: any) =>
+        Promise.resolve(
+          req.toolMode === 'NONE'
+            ? { content: { role: 'model', parts: [{ text: 'Here is what I found.' }] }, usage }
+            : {
+                content: {
+                  role: 'model',
+                  parts: [{ functionCall: { name: 'list_workspaces', args: {} } }],
+                },
+                usage,
+              },
+        ),
+      );
+      const agent = new CoachAgentService(
+        { isConfigured: true, modelName: 'gemini-test', generateContent } as any,
+        service,
+        emptyTemplateModel,
+      );
+      const out = await agent.run({
+        userId: ownerId,
+        threadId: 'thread_1',
+        mode: 'Synthesize',
+        history: [],
+        userText: 'Compare my ideas',
+      });
+      expect(generateContent).toHaveBeenCalledTimes(MAX_TOOL_STEPS + 1);
+      expect(generateContent.mock.calls[MAX_TOOL_STEPS][0].toolMode).toBe('NONE');
+      expect(out.text).toBe('Here is what I found.');
+    });
+
+    it("scopes tools to the signed-in founder and never reveals other users' workspaces", async () => {
+      const { service } = makeToolsService({
+        projectsService: {
+          verifyProjectOwnership: jest.fn().mockRejectedValue(new ForbiddenException('Access denied')),
+        },
+      });
+      const foreign = await service.execute(
+        'get_scorecard',
+        { projectId: new Types.ObjectId().toString() },
+        makeCtx(),
+      );
+      expect(foreign.trace.ok).toBe(false);
+      expect(foreign.response.error).toBe('Workspace not found or not accessible.');
+
+      const noWorkspace = await service.execute(
+        'list_hypotheses',
+        {},
+        makeCtx({ defaultProjectId: undefined }),
+      );
+      expect(String(noWorkspace.response.error)).toContain('No workspace selected');
+    });
+
+    it("only proposes approval cards and grounds evidence in the founder's own words", async () => {
+      const { service, evidenceService } = makeToolsService();
+      const ctx = makeCtx({
+        founderMessages: [
+          'I interviewed 6 clinic managers last week and 4 said they reorder supplies every Monday by phone.',
+        ],
+      });
+      const evidenceArgs = {
+        hypothesisIds: [hypothesisId.toString()],
+        originType: 'participant_observation',
+        direction: 'supports',
+        title: 'Clinic manager interviews',
+        findings: '4 of 6 clinic managers reorder supplies weekly by phone.',
+        participantCount: 6,
+      };
+
+      const invented = await service.execute(
+        'propose_evidence',
+        { ...evidenceArgs, founderQuote: 'Clinics love the product and will pay for it' },
+        ctx,
+      );
+      expect(invented.trace.ok).toBe(false);
+      expect(ctx.proposals).toHaveLength(0);
+
+      const grounded = await service.execute(
+        'propose_evidence',
+        { ...evidenceArgs, founderQuote: '4 said they reorder supplies every Monday by phone' },
+        ctx,
+      );
+      expect(grounded.trace.ok).toBe(true);
+      expect(grounded.response.status).toBe('proposed');
+      expect(ctx.proposals[0]).toEqual(expect.objectContaining({ type: 'evidence', applied: false }));
+      expect(ctx.proposals[0].meta).toContain('Verified origin');
+      expect(ctx.proposals[0].payload?.projectId).toBe(projectId.toString());
+      expect(evidenceService.createEvidence).not.toHaveBeenCalled();
+    });
+
+    it('rejects hypothesis ids from other workspaces and caps proposals per reply', async () => {
+      const countDocuments = jest
+        .fn()
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue(3) });
+      const { service } = makeToolsService({
+        hypothesisModel: {
+          find: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+          countDocuments,
+        },
+      });
+      const ctx = makeCtx();
+      const experimentArgs = {
+        hypothesisIds: [new Types.ObjectId().toString()],
+        templateSlug: 'customer_interview',
+        title: 'Interview sprint',
+        objective: 'Interview 10 clinic managers about how they reorder supplies.',
+      };
+      const foreign = await service.execute('propose_experiment', experimentArgs, ctx);
+      expect(foreign.trace.ok).toBe(false);
+      expect(String(foreign.response.error)).toContain('not saved hypotheses in this workspace');
+
+      // Empty risk board: the error tells the model not to retry and to get the card applied first.
+      countDocuments.mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(0) });
+      const emptyBoard = await service.execute('propose_experiment', experimentArgs, ctx);
+      expect(String(emptyBoard.response.error)).toContain('no saved hypotheses yet');
+      expect(ctx.proposals).toHaveLength(0);
+
+      for (let i = 0; i < MAX_PROPOSALS_PER_TURN; i++) {
+        await service.execute(
+          'propose_hypothesis',
+          {
+            statement: `Clinic managers reorder supplies at least weekly (variant ${i})`,
+            dimension: 'desirability',
+            impact: 'high',
+            uncertainty: 'medium',
+          },
+          ctx,
+        );
+      }
+      expect(ctx.proposals).toHaveLength(MAX_PROPOSALS_PER_TURN);
+      expect(ctx.proposals[0].meta).toBe('Desirability · Risk 6/9');
+      const overflow = await service.execute(
+        'propose_hypothesis',
+        { statement: 'One more testable statement', dimension: 'viability', impact: 'high', uncertainty: 'high' },
+        ctx,
+      );
+      expect(overflow.trace.ok).toBe(false);
+      expect(ctx.proposals).toHaveLength(MAX_PROPOSALS_PER_TURN);
+    });
+
+    it('applies a card server-side from the stored payload exactly once, and reverts on failure', async () => {
+      const threadObjectId = new Types.ObjectId();
+      const threadDoc: any = {
+        _id: threadObjectId,
+        userId: new Types.ObjectId(ownerId),
+        mentionProjectId: projectId,
+        messages: [
+          {
+            id: 'a_1',
+            role: 'ai',
+            text: 'Try this',
+            cards: [
+              {
+                id: 'c_1',
+                type: 'risk',
+                title: 'Add hypothesis to Risk Board',
+                body: 'Clinic managers reorder weekly',
+                applied: false,
+                payload: {
+                  projectId: projectId.toString(),
+                  statement: 'Clinic managers reorder weekly',
+                  dimension: 'desirability',
+                  impact: 'high',
+                  uncertainty: 'high',
+                },
+              },
+              { id: 'c_2', type: 'script', title: 'DM', body: 'Hi there', applied: false },
+            ],
+          },
+        ],
+      };
+      const updateOne = jest
+        .fn()
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }) });
+      const threadModel: any = {
+        findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(threadDoc) }),
+        updateOne,
+      };
+      const hypothesesService: any = {
+        createHypothesis: jest.fn().mockResolvedValue({ _id: hypothesisId }),
+      };
+      const chatService = new ChatService(
+        threadModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { isAvailable: false } as any,
+        {} as any,
+        hypothesesService,
+        {} as any,
+        {} as any,
+      );
+
+      const res = await chatService.applyCard(threadObjectId.toString(), 'a_1', 'c_1', ownerId);
+      expect(hypothesesService.createHypothesis).toHaveBeenCalledWith(
+        projectId.toString(),
+        ownerId,
+        expect.objectContaining({ statement: 'Clinic managers reorder weekly', origin: 'ai_suggested' }),
+      );
+      expect(res.result).toEqual({ kind: 'hypothesis', hypothesisId: hypothesisId.toString() });
+      expect(updateOne.mock.calls[0][1]).toEqual({
+        $set: { 'messages.$[m].cards.$[c].applied': true },
+      });
+      // The claim is guarded in the filter (not via modifiedCount, which timestamps would inflate).
+      expect(updateOne.mock.calls[0][0]).toEqual({
+        _id: threadObjectId,
+        messages: {
+          $elemMatch: { id: 'a_1', cards: { $elemMatch: { id: 'c_1', applied: { $ne: true } } } },
+        },
+      });
+      expect(updateOne.mock.calls[0][2]).toEqual({
+        arrayFilters: [{ 'm.id': 'a_1' }, { 'c.id': 'c_1' }],
+        timestamps: false,
+      });
+
+      // A concurrent second click loses the atomic claim and writes nothing, even though a
+      // timestamps-enabled update would still report modifiedCount 1.
+      updateOne.mockReturnValueOnce({
+        exec: jest.fn().mockResolvedValue({ matchedCount: 0, modifiedCount: 1 }),
+      });
+      await expect(
+        chatService.applyCard(threadObjectId.toString(), 'a_1', 'c_1', ownerId),
+      ).rejects.toThrow(BadRequestException);
+      expect(hypothesesService.createHypothesis).toHaveBeenCalledTimes(1);
+
+      // Copy-only cards have nothing to apply.
+      await expect(
+        chatService.applyCard(threadObjectId.toString(), 'a_1', 'c_2', ownerId),
+      ).rejects.toThrow(BadRequestException);
+
+      // A failed write releases the claim so the founder can retry.
+      hypothesesService.createHypothesis.mockRejectedValueOnce(new BadRequestException('boom'));
+      updateOne.mockClear();
+      await expect(
+        chatService.applyCard(threadObjectId.toString(), 'a_1', 'c_1', ownerId),
+      ).rejects.toThrow('boom');
+      expect(updateOne.mock.calls[1][1]).toEqual({
+        $set: { 'messages.$[m].cards.$[c].applied': false },
+      });
+    });
+
+    it('falls back to the deterministic coach when the Gemini agent fails', async () => {
+      const threadDoc: any = {
+        _id: new Types.ObjectId(),
+        userId: new Types.ObjectId(ownerId),
+        mode: 'Challenge',
+        messages: [],
+        save: jest.fn().mockResolvedValue(true),
+      };
+      const threadModel: any = {
+        findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(threadDoc) }),
+      };
+      const agent: any = {
+        isAvailable: true,
+        run: jest.fn().mockRejectedValue(new Error('Gemini HTTP 503')),
+      };
+      const chatService = new ChatService(
+        threadModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { create: jest.fn().mockResolvedValue(true) } as any,
+        agent,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+      const updated = await chatService.sendMessage(threadDoc._id.toString(), ownerId, {
+        text: 'Marketplace for used lab equipment',
+      });
+      expect(agent.run).toHaveBeenCalled();
+      expect(updated.messages).toHaveLength(2);
+      expect(updated.messages[1].provider).toBe('deterministic_fallback');
+      expect(updated.messages[1].cards?.[0]?.type).toBe('survey');
+      expect(threadDoc.save).toHaveBeenCalled();
+    });
+
+    it('builds alternating Gemini history with card outcomes and strips Markdown', () => {
+      const contents = buildHistoryContents([
+        { id: 'a0', role: 'ai', text: 'Welcome', createdAt: new Date() },
+        { id: 'u1', role: 'user', text: 'Idea one', createdAt: new Date() },
+        { id: 'u2', role: 'user', text: 'More detail', createdAt: new Date() },
+        {
+          id: 'a1',
+          role: 'ai',
+          text: 'Got it',
+          cards: [{ id: 'c', type: 'risk', title: 'Add hypothesis', body: 'x', applied: true }],
+          createdAt: new Date(),
+        },
+      ]);
+      expect(contents.map((c) => c.role)).toEqual(['user', 'model']);
+      expect(contents[0].parts).toHaveLength(2);
+      expect(contents[1].parts[0].text).toContain('(applied by founder)');
+      expect(sanitizeCoachText('## Plan\n**Bold** and *italic* with `code`')).toBe(
+        'Plan\nBold and italic with code',
+      );
+    });
+  });
+
+  describe('Agent-facing data integrity & access fixes', () => {
+    it('rejects evidence linked to hypotheses outside the workspace (NFR-001)', async () => {
+      const evidenceModel: any = { create: jest.fn() };
+      const hypothesisModel: any = {
+        find: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+        }),
+      };
+      const projectsService: any = {
+        verifyProjectOwnership: jest.fn().mockResolvedValue({ _id: projectId }),
+      };
+      const evidenceService = new EvidenceService(evidenceModel, hypothesisModel, projectsService);
+      const base = {
+        originType: 'participant_observation' as const,
+        direction: 'supports' as const,
+        title: 'Interviews',
+        findings: 'Four of six confirmed weekly reorders',
+      };
+      await expect(
+        evidenceService.createEvidence(projectId.toString(), ownerId, {
+          ...base,
+          hypothesisIds: [new Types.ObjectId().toString()],
+        }),
+      ).rejects.toThrow('do not exist in this workspace');
+      await expect(
+        evidenceService.createEvidence(projectId.toString(), ownerId, {
+          ...base,
+          hypothesisIds: ['not-an-id'],
+        }),
+      ).rejects.toThrow('Invalid hypothesis id');
+      expect(evidenceModel.create).not.toHaveBeenCalled();
+    });
+
+    it('checks workspace ownership before evaluating a hypothesis', async () => {
+      const projectsService: any = {
+        verifyProjectOwnership: jest.fn().mockRejectedValue(new ForbiddenException()),
+      };
+      const evidenceService = new EvidenceService({} as any, {} as any, projectsService);
+      await expect(
+        evidenceService.evaluateHypothesisForUser(
+          projectId.toString(),
+          hypothesisId.toString(),
+          otherUserId,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('restricts global methodology and survey writes to admins', () => {
+      const guard = new AdminGuard();
+      const ctxFor = (role: string) =>
+        ({
+          switchToHttp: () => ({ getRequest: () => ({ user: { userId: ownerId, role } }) }),
+        }) as any;
+      expect(() => guard.canActivate(ctxFor('founder'))).toThrow(ForbiddenException);
+      expect(guard.canActivate(ctxFor('admin'))).toBe(true);
+    });
+
+    it('starts new scorecards with zero verified points until evidence exists (BR-01)', () => {
+      const computed = computeProjectScorecard(createDefaultScorecardMap());
+      expect(computed.verifiedPercent).toBe(0);
+      expect(computed.selfAssessedPercent).toBe(computed.totalPercent);
+      expect(getClarityVerdict(85)).toBe('Green Light');
+      expect(getClarityVerdict(70)).toBe('High Potential');
+      expect(getClarityVerdict(50)).toBe('Refine & Explore');
+      expect(getClarityVerdict(49)).toBe('Rework Required');
     });
   });
 });

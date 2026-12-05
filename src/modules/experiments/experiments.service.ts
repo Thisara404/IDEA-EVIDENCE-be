@@ -128,16 +128,10 @@ export class ExperimentsService {
       throw new NotFoundException(`Experiment template "${dto.templateSlug}" not found`);
     }
 
-    const validHypotheses = await this.hypothesisModel
-      .find({
-        _id: { $in: dto.hypothesisIds.map((id) => new Types.ObjectId(id)) },
-        projectId: project._id,
-      })
-      .exec();
-
-    if (validHypotheses.length === 0) {
-      throw new BadRequestException('No valid hypotheses found in this project');
-    }
+    const validHypotheses = await this.findProjectHypotheses(
+      project._id,
+      dto.hypothesisIds,
+    );
 
     const primaryHypothesis = validHypotheses[0];
     const experiment = await this.experimentModel.create({
@@ -209,6 +203,12 @@ export class ExperimentsService {
       throw new NotFoundException('Experiment not found');
     }
 
+    // Validate linked hypotheses before any mutation or audit write.
+    const relinkedHypotheses =
+      Array.isArray(dto.hypothesisIds) && dto.hypothesisIds.length > 0
+        ? await this.findProjectHypotheses(project._id, dto.hypothesisIds)
+        : null;
+
     // FR-019: Significant changes to experiment criteria after execution starts shall be recorded for auditability.
     const isStartedOrCompleted =
       experiment.status === 'in_progress' || experiment.status === 'completed';
@@ -258,8 +258,8 @@ export class ExperimentsService {
     if (typeof dto.requiredEvidence === 'string')
       experiment.requiredEvidence = dto.requiredEvidence.trim();
     if (dto.effortLevel) experiment.effortLevel = dto.effortLevel;
-    if (Array.isArray(dto.hypothesisIds) && dto.hypothesisIds.length > 0) {
-      experiment.hypothesisIds = dto.hypothesisIds.map((id) => new Types.ObjectId(id));
+    if (relinkedHypotheses) {
+      experiment.hypothesisIds = relinkedHypotheses.map((h) => h._id);
     }
 
     if (dto.status && dto.status !== experiment.status) {
@@ -293,6 +293,36 @@ export class ExperimentsService {
 
     await experiment.save();
     return experiment;
+  }
+
+  /**
+   * Resolves client- or agent-supplied hypothesis ids, rejecting malformed ids and ids
+   * that do not belong to this project (NFR-001) instead of silently dropping them.
+   */
+  private async findProjectHypotheses(
+    projectObjectId: Types.ObjectId,
+    rawIds: string[],
+  ): Promise<HypothesisDocument[]> {
+    const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id))));
+    const invalid = uniqueIds.filter((id) => !Types.ObjectId.isValid(id));
+    if (invalid.length > 0) {
+      throw new BadRequestException(`Invalid hypothesis id(s): ${invalid.join(', ')}`);
+    }
+    const hypotheses = await this.hypothesisModel
+      .find({
+        _id: { $in: uniqueIds.map((id) => new Types.ObjectId(id)) },
+        projectId: projectObjectId,
+      })
+      .exec();
+    if (hypotheses.length === 0) {
+      throw new BadRequestException('No valid hypotheses found in this project');
+    }
+    if (hypotheses.length !== uniqueIds.length) {
+      throw new BadRequestException(
+        'One or more linked hypotheses do not exist in this workspace',
+      );
+    }
+    return hypotheses;
   }
 
   async deleteExperiment(projectId: string, experimentId: string, userId: string) {

@@ -2,6 +2,55 @@
 
 All notable changes to the NestJS backend (`/backend`) are documented in this file.
 
+## [0.4.0] - 2026-12-05 — Coach Agent: Gemini Tool Calling, Approval Cards & Agent-Facing Fixes
+
+### Added
+- **Coach agent (`src/modules/chat/agent/`)**: the chat coach is now a Gemini function-calling agent.
+  - `GeminiClient`: REST `generateContent` with `systemInstruction`, `tools`, `toolConfig` (AUTO/NONE), `x-goog-api-key`, 30s timeout, one retry on 429/500/503. It echoes model turns verbatim, keeping `thoughtSignature` and call `id`.
+  - `CoachAgentService`: tool loop of at most 6 steps and 8 calls per step, then a forced text answer. History is the last 16 messages with roles alternating and card outcomes noted. Markdown is stripped.
+  - `CoachToolsService`, with 13 tools, all scoped to the signed-in founder:
+    - Read tools: `list_workspaces`, `get_workspace_overview`, `list_hypotheses`, `list_experiments`, `list_evidence`, `get_scorecard`, `evaluate_hypothesis`.
+    - Propose tools: `propose_hypothesis`, `propose_experiment`, `propose_brief_update`, `propose_evidence`, `draft_outreach_script`, `propose_idea_assessment`.
+    - Propose tools only create approval cards, capped at 4 per reply. Nothing is written until the founder applies a card.
+  - `buildCoachSystemPrompt`: CLARITY-X context, non-negotiable evidence rules, a mode guide (Challenge / Script / Synthesize), and a snapshot of the attached workspace.
+- **Server-side card apply**: `POST /chat/threads/:threadId/messages/:messageId/cards/:cardId/apply`.
+  - Executes the card from its stored payload; the client never sends a payload.
+  - Re-checks workspace ownership and runs through the normal services, so BR-01/02, US-07 and FR-019 still apply.
+  - Claims the card atomically, so concurrent clicks apply it only once.
+  - Releases the claim if the write fails. Returns `{ thread, result }`.
+- **Evidence grounding**: `propose_evidence` must quote the founder's own chat messages verbatim (min 12 chars); `external_research` needs a source reference. The agent cannot invent evidence.
+- **Messages**: `ChatThread` messages now store `cards[]` (with `id`, `payload`, `applied`, `appliedAt`, `result`), `toolTrace[]` and `provider` (`gemini` | `deterministic_fallback`). The legacy single `card` still works through card id `legacy`.
+- **Telemetry**: every reply writes an `AIInteraction` record (`taskType: coach_agent`) with model, steps, tokens and tools used.
+- **`AdminGuard`** (`src/common/admin.guard.ts`).
+- **Tests**: `src/validation-rules.spec.ts` now has 28 tests, adding coverage for:
+  - the agent loop and its step budget
+  - tool scoping, evidence grounding and the proposal cap
+  - apply-once, the concurrent claim and revert on failure
+  - fallback to the deterministic coach
+  - foreign hypothesis IDs, evaluate ownership, the admin guard and scorecard defaults
+
+### Changed
+- **Workspace context in chat**: the coach only sees the workspace attached to the thread; there is no silent fallback to the active or first workspace.
+  - `mentionProjectId: null` detaches the workspace.
+  - Attaching a workspace the user does not own returns 404.
+  - New threads with no workspace start in idea discovery.
+- **Fallback**: if `GEMINI_API_KEY` is missing or Gemini fails, the deterministic coach answers with `provider: deterministic_fallback`.
+- **Scorecard defaults**: all 20 parameters now start `verified: false`, so verified points come only from evidence (BR-01). Added `getClarityVerdict()`.
+- **Admin-only global content**: `PUT /methodology/frameworks/:key`, `PUT /methodology/experiment-templates/:slug` and `POST /onboarding/import-questions` now need `role: admin`. Without this, any user could change content that is fed into every user's agent prompt.
+
+### Fixed
+- `POST /projects/:projectId/evidence` rejects hypothesis IDs that are invalid or belong to another workspace.
+- `POST/PATCH /projects/:projectId/experiments` rejects invalid or foreign hypothesis IDs. Validation now runs before the FR-019 audit write, so a rejected update leaves no stray audit event.
+- `GET /projects/:projectId/evidence/evaluate/:hypothesisId` now checks workspace ownership and that the hypothesis belongs to the project.
+
+### Removed
+- `PATCH /chat/threads/:threadId/cards/:messageId/apply`, replaced by the POST route above.
+
+### Notes
+- Projects created before this release keep their stored scorecards, which may still mark parameters `verified: true`. No migration was run.
+
+---
+
 ## [0.3.0] - 2026-12-03 — Obsidian Prism: Persisted AI Chat, Survey Enhancements & 100% Scorecard
 
 ### Added

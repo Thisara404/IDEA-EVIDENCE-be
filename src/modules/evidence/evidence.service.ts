@@ -86,6 +86,10 @@ export class EvidenceService {
         'Evidence must be linked to at least one hypothesis (FR-017)',
       );
     }
+    const hypothesisObjectIds = await this.resolveProjectHypothesisIds(
+      project._id,
+      dto.hypothesisIds,
+    );
 
     // Strict enforcement of BR-02:
     // AI-generated statements and founder predictions cannot become verified evidence records.
@@ -97,7 +101,7 @@ export class EvidenceService {
         dto.experimentId && Types.ObjectId.isValid(dto.experimentId)
           ? new Types.ObjectId(dto.experimentId)
           : undefined,
-      hypothesisIds: dto.hypothesisIds.map((id) => new Types.ObjectId(id)),
+      hypothesisIds: hypothesisObjectIds,
       originType: dto.originType,
       isVerifiedEvidence,
       direction: dto.direction || 'neutral',
@@ -116,8 +120,8 @@ export class EvidenceService {
     });
 
     const evaluations = await Promise.all(
-      dto.hypothesisIds.map((hId) =>
-        this.evaluateHypothesisEvidence(project._id.toString(), hId),
+      hypothesisObjectIds.map((hId) =>
+        this.evaluateHypothesisEvidence(project._id.toString(), hId.toString()),
       ),
     );
 
@@ -144,6 +148,52 @@ export class EvidenceService {
       evidence,
       hypothesisEvaluations: evaluations,
     };
+  }
+
+  /**
+   * Validates client- or agent-supplied hypothesis ids: every id must be a valid ObjectId
+   * of a hypothesis inside this project (NFR-001). Returns de-duplicated ObjectIds.
+   */
+  private async resolveProjectHypothesisIds(
+    projectObjectId: Types.ObjectId,
+    rawIds: string[],
+  ): Promise<Types.ObjectId[]> {
+    const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id))));
+    const invalid = uniqueIds.filter((id) => !Types.ObjectId.isValid(id));
+    if (invalid.length > 0) {
+      throw new BadRequestException(`Invalid hypothesis id(s): ${invalid.join(', ')}`);
+    }
+    const objectIds = uniqueIds.map((id) => new Types.ObjectId(id));
+    const found = await this.hypothesisModel
+      .find({ _id: { $in: objectIds }, projectId: projectObjectId })
+      .select('_id')
+      .exec();
+    if (found.length !== objectIds.length) {
+      throw new BadRequestException(
+        'One or more linked hypotheses do not exist in this workspace',
+      );
+    }
+    return objectIds;
+  }
+
+  /** Ownership-checked evaluation used by the REST endpoint and the coach agent. */
+  async evaluateHypothesisForUser(
+    projectId: string,
+    hypothesisId: string,
+    userId: string,
+  ): Promise<HypothesisEvaluationSummary> {
+    const project = await this.projectsService.verifyProjectOwnership(projectId, userId);
+    if (!Types.ObjectId.isValid(hypothesisId)) {
+      throw new NotFoundException('Hypothesis not found');
+    }
+    const hypothesis = await this.hypothesisModel
+      .findOne({ _id: new Types.ObjectId(hypothesisId), projectId: project._id })
+      .select('_id')
+      .exec();
+    if (!hypothesis) {
+      throw new NotFoundException('Hypothesis not found');
+    }
+    return this.evaluateHypothesisEvidence(project._id.toString(), hypothesisId);
   }
 
   // FR-018, FR-022, BR-02, BR-04, BR-08:

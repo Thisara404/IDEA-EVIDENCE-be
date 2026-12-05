@@ -2,12 +2,15 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
+  AIInteraction,
+  AIInteractionDocument,
+  ChatCardType,
   ChatMessageCard,
   ChatMessageItem,
   ChatThread,
@@ -15,6 +18,7 @@ import {
   CoachMode,
   Evidence,
   EvidenceDocument,
+  EvidenceOriginType,
   Hypothesis,
   HypothesisDocument,
   IdeaBrief,
@@ -22,31 +26,56 @@ import {
   IdeaProject,
   IdeaProjectDocument,
 } from '../../schemas';
+import { EvidenceService } from '../evidence/evidence.service';
+import { ExperimentsService } from '../experiments/experiments.service';
+import { HypothesesService } from '../hypotheses/hypotheses.service';
+import { ProjectsService } from '../projects/projects.service';
+import {
+  CoachAgentInput,
+  CoachAgentOutput,
+  CoachAgentService,
+} from './agent/coach-agent.service';
+import { newCardId } from './agent/coach-tools.service';
 
 export interface CreateThreadDto {
   initialPrompt?: string;
-  mentionProjectId?: string;
+  mentionProjectId?: string | null;
   mode?: CoachMode;
 }
 
 export interface SendMessageDto {
   text: string;
   mode?: CoachMode;
-  mentionProjectId?: string;
+  /** A project id attaches that workspace; null or '' detaches the current one. */
+  mentionProjectId?: string | null;
 }
 
 export interface UpdateThreadDto {
   title?: string;
-  mentionProjectId?: string;
+  /** A project id attaches that workspace; null or '' detaches the current one. */
+  mentionProjectId?: string | null;
   mode?: CoachMode;
   isPinned?: boolean;
   isArchived?: boolean;
 }
 
+/** cardId used by the client for the single `card` on messages created before the agent. */
+export const LEGACY_CARD_ID = 'legacy';
+
+const COACH_MODES: CoachMode[] = ['Challenge', 'Script', 'Synthesize'];
+const APPLICABLE_CARD_TYPES: ChatCardType[] = ['risk', 'experiment', 'brief', 'evidence'];
+const MAX_MESSAGE_CHARS = 8000;
+
+type FallbackContext = {
+  project: IdeaProjectDocument;
+  brief: IdeaBriefDocument | null;
+  hypotheses: HypothesisDocument[];
+  verifiedCount: number;
+};
+
 @Injectable()
 export class ChatService {
-  private readonly apiKey: string;
-  private readonly modelName: string;
+  private readonly logger = new Logger(ChatService.name);
 
   constructor(
     @InjectModel(ChatThread.name)
@@ -59,14 +88,14 @@ export class ChatService {
     private readonly hypothesisModel: Model<HypothesisDocument>,
     @InjectModel(Evidence.name)
     private readonly evidenceModel: Model<EvidenceDocument>,
-    private readonly configService: ConfigService,
-  ) {
-    this.apiKey = this.configService.get<string>('GEMINI_API_KEY', '').trim();
-    this.modelName = this.configService.get<string>(
-      'GEMINI_MODEL',
-      'gemini-2.5-flash',
-    );
-  }
+    @InjectModel(AIInteraction.name)
+    private readonly aiInteractionModel: Model<AIInteractionDocument>,
+    private readonly coachAgent: CoachAgentService,
+    private readonly projectsService: ProjectsService,
+    private readonly hypothesesService: HypothesesService,
+    private readonly experimentsService: ExperimentsService,
+    private readonly evidenceService: EvidenceService,
+  ) {}
 
   async listThreads(userId: string) {
     return this.threadModel
@@ -90,76 +119,46 @@ export class ChatService {
   }
 
   async createThread(userId: string, dto: CreateThreadDto) {
-    const cleanPrompt = (dto.initialPrompt || '').trim();
-    const title = cleanPrompt
-      ? cleanPrompt.length > 40
-        ? cleanPrompt.slice(0, 37) + '...'
-        : cleanPrompt
-      : 'New Idea Chat';
+    const cleanPrompt = this.cleanMessageText(dto.initialPrompt);
+    const mode = this.resolveMode(dto.mode, 'Challenge');
+    const mentionId = await this.resolveOwnedProjectId(dto.mentionProjectId, userId);
 
-    const messages: ChatMessageItem[] = [];
-    let mentionId: Types.ObjectId | undefined;
-    if (dto.mentionProjectId && Types.ObjectId.isValid(dto.mentionProjectId)) {
-      const proj = await this.projectModel
-        .findOne({
-          _id: new Types.ObjectId(dto.mentionProjectId),
-          ownerId: new Types.ObjectId(userId),
-        })
-        .exec();
-      if (proj) mentionId = proj._id;
-    }
-
-    if (cleanPrompt) {
-      messages.push({
-        id: `u_${Date.now()}`,
-        role: 'user',
-        text: cleanPrompt,
-        createdAt: new Date(),
-      });
-
-      const projectContext = mentionId
-        ? await this.loadProjectContext(mentionId.toString(), userId)
-        : null;
-
-      const aiMsg = await this.generateCoachReply(
-        cleanPrompt,
-        dto.mode || 'Challenge',
-        projectContext,
-        1,
-        true,
-      );
-      messages.push(aiMsg);
-    }
-
-    return this.threadModel.create({
+    const thread = await this.threadModel.create({
       userId: new Types.ObjectId(userId),
-      title,
+      title: cleanPrompt ? this.deriveTitle(cleanPrompt) : 'New Idea Chat',
       mentionProjectId: mentionId,
       ideaSeed: cleanPrompt,
-      mode: dto.mode || 'Challenge',
-      messages,
+      mode,
+      messages: [],
     });
+
+    if (!cleanPrompt) {
+      return thread;
+    }
+
+    const userMessage = this.buildUserMessage(cleanPrompt);
+    const aiMessage = await this.composeReply({
+      userId,
+      threadId: thread._id.toString(),
+      mode,
+      history: [],
+      userText: cleanPrompt,
+      attachedProjectId: mentionId?.toString(),
+    });
+    thread.messages.push(userMessage, aiMessage);
+    await thread.save();
+    return thread;
   }
 
   async updateThread(threadId: string, userId: string, dto: UpdateThreadDto) {
     const thread = await this.getThread(threadId, userId);
     if (dto.title?.trim()) {
-      thread.title = dto.title.trim();
+      thread.title = dto.title.trim().slice(0, 120);
     }
-    if (dto.mode && ['Challenge', 'Script', 'Synthesize'].includes(dto.mode)) {
+    if (dto.mode && COACH_MODES.includes(dto.mode)) {
       thread.mode = dto.mode;
     }
-    if (dto.mentionProjectId && Types.ObjectId.isValid(dto.mentionProjectId)) {
-      const proj = await this.projectModel
-        .findOne({
-          _id: new Types.ObjectId(dto.mentionProjectId),
-          ownerId: new Types.ObjectId(userId),
-        })
-        .exec();
-      if (proj) {
-        thread.mentionProjectId = proj._id;
-      }
-    }
+    await this.applyMentionChange(thread, dto.mentionProjectId, userId);
     if (typeof dto.isArchived === 'boolean') {
       thread.isArchived = dto.isArchived;
       if (dto.isArchived) {
@@ -177,71 +176,90 @@ export class ChatService {
   }
 
   async sendMessage(threadId: string, userId: string, dto: SendMessageDto) {
-    const cleanText = (dto.text || '').trim();
+    const cleanText = this.cleanMessageText(dto.text);
     if (!cleanText) {
       throw new BadRequestException('Message text is required');
     }
 
     const thread = await this.getThread(threadId, userId);
-    const activeMode: CoachMode =
-      dto.mode && ['Challenge', 'Script', 'Synthesize'].includes(dto.mode)
-        ? dto.mode
-        : thread.mode || 'Challenge';
+    const activeMode = this.resolveMode(dto.mode, thread.mode || 'Challenge');
     thread.mode = activeMode;
+    await this.applyMentionChange(thread, dto.mentionProjectId, userId);
 
-    if (dto.mentionProjectId && Types.ObjectId.isValid(dto.mentionProjectId)) {
-      const proj = await this.projectModel
-        .findOne({
-          _id: new Types.ObjectId(dto.mentionProjectId),
-          ownerId: new Types.ObjectId(userId),
-        })
-        .exec();
-      if (proj) thread.mentionProjectId = proj._id;
-    }
-
-    if (thread.messages.length === 0) {
-      thread.title =
-        cleanText.length > 40 ? cleanText.slice(0, 37) + '...' : cleanText;
+    const history: ChatMessageItem[] = [...thread.messages];
+    if (history.length === 0) {
+      thread.title = this.deriveTitle(cleanText);
       thread.ideaSeed = cleanText;
     }
 
-    thread.messages.push({
-      id: `u_${Date.now()}`,
-      role: 'user',
-      text: cleanText,
-      createdAt: new Date(),
+    thread.messages.push(this.buildUserMessage(cleanText));
+    const aiMessage = await this.composeReply({
+      userId,
+      threadId: thread._id.toString(),
+      mode: activeMode,
+      history,
+      userText: cleanText,
+      attachedProjectId: thread.mentionProjectId?.toString(),
     });
-
-    const projectContext = thread.mentionProjectId
-      ? await this.loadProjectContext(thread.mentionProjectId.toString(), userId)
-      : null;
-
-    const userMsgCount = thread.messages.filter((m) => m.role === 'user').length;
-    const isDiscoverySeed = Boolean(thread.ideaSeed) && !thread.mentionProjectId;
-
-    const aiReply = await this.generateCoachReply(
-      cleanText,
-      activeMode,
-      projectContext,
-      userMsgCount,
-      isDiscoverySeed,
-    );
-    thread.messages.push(aiReply);
+    thread.messages.push(aiMessage);
 
     await thread.save();
     return thread;
   }
 
-  async markCardApplied(threadId: string, messageId: string, userId: string) {
+  /**
+   * Executes an approval card server-side using the payload the agent stored, then marks
+   * it applied. The client never supplies the payload, so it cannot be tampered with.
+   */
+  async applyCard(threadId: string, messageId: string, cardId: string, userId: string) {
     const thread = await this.getThread(threadId, userId);
-    const msg = thread.messages.find((m) => m.id === messageId);
-    if (!msg || !msg.card) {
-      throw new NotFoundException('Message card not found');
+    const message = thread.messages.find((m) => m.id === messageId);
+    if (!message) {
+      throw new NotFoundException('Message not found');
     }
-    msg.card = { ...msg.card, applied: true };
-    thread.markModified('messages');
-    await thread.save();
-    return thread;
+    const isLegacy = cardId === LEGACY_CARD_ID;
+    const card = isLegacy
+      ? message.card
+      : (message.cards || []).find((c) => c.id === cardId);
+    if (!card) {
+      throw new NotFoundException('Card not found');
+    }
+    if (!APPLICABLE_CARD_TYPES.includes(card.type)) {
+      throw new BadRequestException('This card does not save anything to your workspace');
+    }
+    if (card.applied) {
+      throw new BadRequestException('This suggestion was already applied');
+    }
+    const projectId = String(card.payload?.projectId || thread.mentionProjectId || '');
+    if (!projectId) {
+      throw new BadRequestException('Attach a workspace to this chat before applying');
+    }
+
+    // Atomic claim prevents double-apply from concurrent clicks.
+    const claimed = await this.setCardAppliedFlag(thread._id, messageId, cardId, isLegacy, true);
+    if (!claimed) {
+      throw new BadRequestException('This suggestion was already applied');
+    }
+
+    let result: Record<string, any>;
+    try {
+      result = await this.executeCard(card, projectId, userId);
+    } catch (err) {
+      await this.setCardAppliedFlag(thread._id, messageId, cardId, isLegacy, false);
+      throw err;
+    }
+
+    const base = isLegacy ? 'messages.$[m].card' : 'messages.$[m].cards.$[c]';
+    await this.threadModel
+      .updateOne(
+        { _id: thread._id },
+        { $set: { [`${base}.appliedAt`]: new Date(), [`${base}.result`]: result } },
+        { arrayFilters: this.cardArrayFilters(messageId, cardId, isLegacy) },
+      )
+      .exec();
+
+    const updated = await this.threadModel.findById(thread._id).exec();
+    return { thread: updated, result };
   }
 
   async deleteMessage(threadId: string, messageId: string, userId: string) {
@@ -268,7 +286,209 @@ export class ChatService {
     return { deleted: true, threadId };
   }
 
-  private async loadProjectContext(projectId: string, userId: string) {
+  // ---------------------------------------------------------------------------
+  // Reply composition
+  // ---------------------------------------------------------------------------
+
+  private async composeReply(input: CoachAgentInput): Promise<ChatMessageItem> {
+    const startedAt = Date.now();
+    if (this.coachAgent.isAvailable) {
+      try {
+        const output = await this.coachAgent.run(input);
+        void this.recordInteraction(input, Date.now() - startedAt, output);
+        return {
+          id: `a_${Date.now()}`,
+          role: 'ai',
+          text: output.text,
+          mode: input.mode,
+          contextUsed: output.contextUsed,
+          cards: output.cards,
+          toolTrace: output.toolTrace,
+          provider: 'gemini',
+          createdAt: new Date(),
+        };
+      } catch (err: any) {
+        this.logger.warn(
+          `Coach agent failed, using deterministic fallback: ${err?.message || err}`,
+        );
+      }
+    }
+
+    const fallback = await this.buildFallbackReply(input);
+    void this.recordInteraction(input, Date.now() - startedAt, null);
+    return fallback;
+  }
+
+  private async recordInteraction(
+    input: CoachAgentInput,
+    latencyMs: number,
+    output: CoachAgentOutput | null,
+  ) {
+    try {
+      await this.aiInteractionModel.create({
+        projectId:
+          input.attachedProjectId && Types.ObjectId.isValid(input.attachedProjectId)
+            ? new Types.ObjectId(input.attachedProjectId)
+            : undefined,
+        userId: new Types.ObjectId(input.userId),
+        taskType: 'coach_agent',
+        provider: output ? 'gemini' : 'deterministic_fallback',
+        modelName: output ? output.modelName : 'rule-coach-v1',
+        latencyMs,
+        fallbackUsed: !output,
+        structuredOutputSummary: output
+          ? {
+              mode: input.mode,
+              steps: output.steps,
+              tools: output.toolTrace.map((t) => `${t.name}${t.ok ? '' : ':error'}`),
+              cards: output.cards.map((c) => c.type),
+              promptTokens: output.usage.promptTokens,
+              outputTokens: output.usage.outputTokens,
+            }
+          : { mode: input.mode },
+      });
+    } catch {
+      // Non-blocking telemetry
+    }
+  }
+
+  private async buildFallbackReply(input: CoachAgentInput): Promise<ChatMessageItem> {
+    const ctx = input.attachedProjectId
+      ? await this.loadFallbackContext(input.attachedProjectId, input.userId)
+      : null;
+    const mode = input.mode;
+    const base = {
+      id: `a_${Date.now()}`,
+      role: 'ai' as const,
+      mode,
+      provider: 'deterministic_fallback' as const,
+      createdAt: new Date(),
+    };
+
+    // New-idea discovery: no workspace attached to this chat.
+    if (!ctx) {
+      const userMessageCount = input.history.filter((m) => m.role === 'user').length + 1;
+      if (userMessageCount === 1) {
+        return {
+          ...base,
+          text: 'Interesting direction! Before we score this idea, who is the exact person feeling this pain most today, and what workaround are they currently paying for or hacking together?',
+          contextUsed: 'New Idea Discovery',
+          cards: [
+            {
+              id: newCardId(),
+              type: 'survey',
+              title: 'Ready when you are',
+              body: 'Reply normally here to sharpen your idea, or jump straight into the quick Idea Assessment whenever you want to generate your validation workspace.',
+              meta: 'Next Step · Assessment',
+              applied: false,
+            },
+          ],
+        };
+      }
+      return {
+        ...base,
+        text: 'Great clarity—I have what I need to calibrate your 100% validation scorecard. Continue to the dedicated Idea Assessment page whenever you are ready, or keep chatting here.',
+        contextUsed: 'Ready for Assessment',
+        cards: [
+          {
+            id: newCardId(),
+            type: 'survey',
+            title: 'Move to Idea Assessment',
+            body: 'Answer a few quick precision questions to automatically create your named workspace and baseline scorecard.',
+            meta: 'Recommended',
+            applied: false,
+          },
+        ],
+      };
+    }
+
+    const projectId = ctx.project._id.toString();
+    const projTitle = ctx.project.title || 'your idea';
+    const contextUsed = `@${projTitle.split('—')[0].trim()} · ${ctx.verifiedCount} verified`;
+    const targetAudience = ctx.brief?.targetAudience || 'target early adopters';
+    const topRisk = ctx.hypotheses[0];
+
+    if (mode === 'Script') {
+      const scriptText = `Hey [Name] — quick question. How are you handling ${projTitle.toLowerCase()} right now? Most ${targetAudience} I spoke with lose hours every week to manual workarounds. Not pitching anything—just trying to understand the last time that broke for you.`;
+      return {
+        ...base,
+        text: `Here is a non-leading outreach message tailored for ${targetAudience}. Remember: ask about their past week, never pitch your solution in the opener.`,
+        contextUsed,
+        cards: [
+          {
+            id: newCardId(),
+            type: 'script',
+            title: 'Non-Leading Outreach DM',
+            body: scriptText,
+            meta: 'Copy & Send',
+            applied: false,
+          },
+        ],
+      };
+    }
+
+    if (mode === 'Synthesize') {
+      const cards: ChatMessageCard[] = topRisk
+        ? [
+            {
+              id: newCardId(),
+              type: 'experiment',
+              title: 'Run 10-Customer Commitment Test',
+              body: `Test "${topRisk.statement}" with a concrete offer or past-behavior interview.`,
+              meta: 'Recommended Experiment',
+              applied: false,
+              payload: {
+                projectId,
+                hypothesisIds: [topRisk._id.toString()],
+                templateSlug: 'customer_interview',
+                title: `Discovery Sprint: ${projTitle.slice(0, 40)}`,
+                objective: `Test "${topRisk.statement}" with a concrete offer or past-behavior interview.`,
+              },
+            },
+          ]
+        : [];
+      return {
+        ...base,
+        text: `For "${projTitle}", you currently have ${ctx.verifiedCount} verified real-world evidence record(s). The fastest next step is a focused commitment or interview test before writing code.`,
+        contextUsed,
+        cards,
+      };
+    }
+
+    // Default: Challenge mode
+    const suggestedRisk = topRisk
+      ? `Customers in "${targetAudience}" already accept their current workaround and will not switch for "${projTitle}".`
+      : `Target customers do not experience "${input.userText.slice(0, 60)}" frequently enough to pay for a dedicated solution.`;
+
+    return {
+      ...base,
+      text: `Let's pressure-test "${projTitle}". Compliments don't prove demand—what concrete evidence shows ${targetAudience} are losing time or money today? I drafted a high-risk assumption you can add straight to your Risk Board.`,
+      contextUsed,
+      cards: [
+        {
+          id: newCardId(),
+          type: 'risk',
+          title: 'Add High-Risk Assumption to Board',
+          body: suggestedRisk,
+          meta: 'Desirability · High Risk',
+          applied: false,
+          payload: {
+            projectId,
+            statement: suggestedRisk,
+            dimension: 'desirability',
+            impact: 'high',
+            uncertainty: 'high',
+          },
+        },
+      ],
+    };
+  }
+
+  private async loadFallbackContext(
+    projectId: string,
+    userId: string,
+  ): Promise<FallbackContext | null> {
+    if (!Types.ObjectId.isValid(projectId)) return null;
     const project = await this.projectModel
       .findOne({
         _id: new Types.ObjectId(projectId),
@@ -277,223 +497,195 @@ export class ChatService {
       .exec();
     if (!project) return null;
 
-    const [brief, hypotheses, evidence] = await Promise.all([
+    const [brief, hypotheses, verifiedCount] = await Promise.all([
       this.briefModel.findOne({ projectId: project._id }).exec(),
-      this.hypothesisModel
-        .find({ projectId: project._id })
-        .sort({ riskScore: -1 })
+      this.hypothesisModel.find({ projectId: project._id }).sort({ riskScore: -1 }).exec(),
+      this.evidenceModel
+        .countDocuments({ projectId: project._id, isVerifiedEvidence: true })
         .exec(),
-      this.evidenceModel.find({ projectId: project._id }).exec(),
     ]);
-
-    return {
-      project,
-      brief,
-      hypotheses,
-      verifiedCount: evidence.filter((e) => e.isVerifiedEvidence).length,
-    };
+    return { project, brief, hypotheses, verifiedCount };
   }
 
-  private async generateCoachReply(
-    userText: string,
-    mode: CoachMode,
-    ctx: {
-      project: IdeaProjectDocument;
-      brief: IdeaBriefDocument | null;
-      hypotheses: HypothesisDocument[];
-      verifiedCount: number;
-    } | null,
-    userMsgCount: number,
-    isDiscoverySeed: boolean,
-  ): Promise<ChatMessageItem> {
-    const contextLabel = ctx
-      ? `@${ctx.project.title.split('—')[0].trim()} · ${ctx.verifiedCount} verified`
-      : 'Idea Discovery';
+  // ---------------------------------------------------------------------------
+  // Card execution
+  // ---------------------------------------------------------------------------
 
-    if (isDiscoverySeed && userMsgCount === 1) {
-      return {
-        id: `a_${Date.now() + 1}`,
-        role: 'ai',
-        text: `Interesting direction! Before we score this idea, who is the exact person feeling this pain most today, and what workaround are they currently paying for or hacking together?`,
-        mode,
-        contextUsed: 'New Idea Discovery',
-        card: {
-          type: 'survey',
-          title: 'Ready when you are',
-          body: 'Reply normally here to sharpen your idea, or jump straight into the quick Idea Assessment whenever you want to generate your validation workspace.',
-          meta: 'Next Step · Assessment',
-          applied: false,
-        },
-        createdAt: new Date(),
-      };
+  private async executeCard(
+    card: ChatMessageCard,
+    projectId: string,
+    userId: string,
+  ): Promise<Record<string, any>> {
+    const p = card.payload || {};
+    switch (card.type) {
+      case 'risk': {
+        const hypothesis = await this.hypothesesService.createHypothesis(projectId, userId, {
+          statement: p.statement || card.body,
+          dimension: p.dimension || 'desirability',
+          impact: p.impact || 'high',
+          uncertainty: p.uncertainty || 'high',
+          recommendedTestMethod: p.recommendedTestMethod || '',
+          successCriterion: p.successCriterion || '',
+          origin: 'ai_suggested',
+        });
+        return { kind: 'hypothesis', hypothesisId: hypothesis._id.toString() };
+      }
+      case 'experiment': {
+        let hypothesisIds: string[] = Array.isArray(p.hypothesisIds)
+          ? p.hypothesisIds.map(String)
+          : p.hypothesisId
+            ? [String(p.hypothesisId)]
+            : [];
+        if (hypothesisIds.length === 0) {
+          // Legacy cards without a linked hypothesis: use the riskiest one in the workspace.
+          const project = await this.projectsService.verifyProjectOwnership(projectId, userId);
+          const top = await this.hypothesisModel
+            .findOne({ projectId: project._id })
+            .sort({ riskScore: -1 })
+            .exec();
+          if (!top) {
+            throw new BadRequestException('Add a hypothesis to this workspace first');
+          }
+          hypothesisIds = [top._id.toString()];
+        }
+        const prompts: string[] = Array.isArray(p.interviewOrTaskPrompts)
+          ? p.interviewOrTaskPrompts
+          : [];
+        const experiment = await this.experimentsService.createExperiment(projectId, userId, {
+          hypothesisIds,
+          templateSlug: p.templateSlug || 'customer_interview',
+          title: p.title || card.title,
+          objective: p.objective || card.body,
+          targetParticipants: p.targetParticipants || undefined,
+          interviewOrTaskPrompts: prompts.length > 0 ? prompts : undefined,
+          successCriteria: p.successCriteria || undefined,
+        });
+        return { kind: 'experiment', experimentId: experiment._id.toString() };
+      }
+      case 'brief': {
+        const fields = p.fields && typeof p.fields === 'object' ? p.fields : {};
+        await this.projectsService.updateBrief(projectId, userId, {
+          problemStatement: fields.problemStatement,
+          targetAudience: fields.targetAudience,
+          targetMarket: fields.targetMarket,
+          valueProposition: fields.valueProposition,
+          existingAlternatives: fields.existingAlternatives,
+          revenueHypothesis: fields.revenueHypothesis,
+          keyConstraints: fields.keyConstraints,
+        });
+        return { kind: 'brief', fields: Object.keys(fields) };
+      }
+      case 'evidence': {
+        const created = await this.evidenceService.createEvidence(projectId, userId, {
+          hypothesisIds: Array.isArray(p.hypothesisIds) ? p.hypothesisIds.map(String) : [],
+          originType: p.originType as EvidenceOriginType,
+          direction: p.direction || 'neutral',
+          title: p.title || card.title,
+          findings: p.findings || card.body,
+          directQuotesOrMetrics: p.directQuotesOrMetrics || '',
+          sourceReference: p.sourceReference || '',
+          participantCount:
+            typeof p.participantCount === 'number' ? p.participantCount : undefined,
+          limitations: p.limitations || '',
+        });
+        return {
+          kind: 'evidence',
+          evidenceId: created.evidence._id.toString(),
+          verified: created.evidence.isVerifiedEvidence,
+        };
+      }
+      default:
+        throw new BadRequestException('This card does not save anything to your workspace');
     }
+  }
 
-    if (isDiscoverySeed && userMsgCount >= 2) {
-      return {
-        id: `a_${Date.now() + 1}`,
-        role: 'ai',
-        text: `Great clarity—I have what I need to calibrate your 100% validation scorecard. Continue to the dedicated Idea Assessment page whenever you are ready, or keep chatting here.`,
-        mode,
-        contextUsed: 'Ready for Assessment',
-        card: {
-          type: 'survey',
-          title: 'Move to Idea Assessment',
-          body: 'Answer a few quick precision questions to automatically create your named workspace and baseline scorecard.',
-          meta: 'Recommended',
-          applied: false,
-        },
-        createdAt: new Date(),
-      };
+  private cardArrayFilters(messageId: string, cardId: string, isLegacy: boolean) {
+    return isLegacy ? [{ 'm.id': messageId }] : [{ 'm.id': messageId }, { 'c.id': cardId }];
+  }
+
+  /**
+   * Flips `applied` only if it currently has the opposite value; returns whether this call won.
+   * The guard lives in the query filter and success is read from `matchedCount`: the schema's
+   * `timestamps` would otherwise bump `updatedAt` and make `modifiedCount` 1 even when no card
+   * matched, letting two concurrent clicks both execute the write.
+   */
+  private async setCardAppliedFlag(
+    threadObjectId: Types.ObjectId,
+    messageId: string,
+    cardId: string,
+    isLegacy: boolean,
+    applied: boolean,
+  ): Promise<boolean> {
+    const expectedBefore = applied ? { $ne: true } : true;
+    const path = isLegacy ? 'messages.$[m].card.applied' : 'messages.$[m].cards.$[c].applied';
+    const messageMatch = isLegacy
+      ? { id: messageId, 'card.applied': expectedBefore }
+      : { id: messageId, cards: { $elemMatch: { id: cardId, applied: expectedBefore } } };
+    const res = await this.threadModel
+      .updateOne(
+        { _id: threadObjectId, messages: { $elemMatch: messageMatch } },
+        { $set: { [path]: applied } },
+        { arrayFilters: this.cardArrayFilters(messageId, cardId, isLegacy), timestamps: false },
+      )
+      .exec();
+    return (res?.matchedCount || 0) > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  private async applyMentionChange(
+    thread: ChatThreadDocument,
+    mentionProjectId: string | null | undefined,
+    userId: string,
+  ) {
+    if (mentionProjectId === undefined) return;
+    if (mentionProjectId === null || mentionProjectId === '') {
+      thread.mentionProjectId = undefined;
+      return;
     }
-
-    const llmReply = await this.tryGeminiReply(userText, mode, ctx);
-    if (llmReply) {
-      return {
-        id: `a_${Date.now() + 1}`,
-        role: 'ai',
-        text: llmReply.text,
-        mode,
-        contextUsed: contextLabel,
-        card: llmReply.card,
-        createdAt: new Date(),
-      };
+    const ownedId = await this.resolveOwnedProjectId(mentionProjectId, userId);
+    if (!ownedId) {
+      // Same message for "missing" and "someone else's" so workspace ids cannot be probed.
+      throw new NotFoundException('Workspace not found');
     }
+    thread.mentionProjectId = ownedId;
+  }
 
-    const projTitle = ctx?.project.title || 'your idea';
-    const targetAudience = ctx?.brief?.targetAudience || 'target early adopters';
-    const topRisk = ctx?.hypotheses?.[0];
+  private async resolveOwnedProjectId(
+    projectId: string | null | undefined,
+    userId: string,
+  ): Promise<Types.ObjectId | undefined> {
+    if (!projectId || !Types.ObjectId.isValid(projectId)) return undefined;
+    const project = await this.projectModel
+      .findOne({
+        _id: new Types.ObjectId(projectId),
+        ownerId: new Types.ObjectId(userId),
+      })
+      .select('_id')
+      .exec();
+    return project?._id;
+  }
 
-    if (mode === 'Script') {
-      const scriptText = `Hey [Name] — quick question. How are you handling ${projTitle.toLowerCase()} right now? Most ${targetAudience} I spoke with lose hours every week to manual workarounds. Not pitching anything—just trying to understand the last time that broke for you.`;
-      return {
-        id: `a_${Date.now() + 1}`,
-        role: 'ai',
-        text: `Here is a non-leading outreach message tailored for ${targetAudience}. Remember: ask about their past week, never pitch your solution in the opener.`,
-        mode,
-        contextUsed: contextLabel,
-        card: {
-          type: 'script',
-          title: 'Non-Leading Outreach DM',
-          body: scriptText,
-          meta: 'Copy & Send',
-          applied: false,
-        },
-        createdAt: new Date(),
-      };
-    }
+  private resolveMode(mode: CoachMode | undefined, fallback: CoachMode): CoachMode {
+    return mode && COACH_MODES.includes(mode) ? mode : fallback;
+  }
 
-    if (mode === 'Synthesize') {
-      return {
-        id: `a_${Date.now() + 1}`,
-        role: 'ai',
-        text: `For "${projTitle}", you currently have ${ctx?.verifiedCount || 0} verified real-world evidence record(s). The fastest next step is a focused commitment or interview test before writing code.`,
-        mode,
-        contextUsed: contextLabel,
-        card: {
-          type: 'experiment',
-          title: 'Run 10-Customer Commitment Test',
-          body: `Test "${topRisk?.statement || `Will ${targetAudience} commit time or money to solve this pain?`}" with a concrete offer or past-behavior interview.`,
-          meta: 'Recommended Experiment',
-          applied: false,
-          payload: {
-            hypothesisId: topRisk?._id?.toString(),
-            templateSlug: 'customer_interview',
-            title: `Discovery Sprint: ${projTitle.slice(0, 40)}`,
-          },
-        },
-        createdAt: new Date(),
-      };
-    }
+  private cleanMessageText(text: string | undefined): string {
+    return (text || '').trim().slice(0, MAX_MESSAGE_CHARS);
+  }
 
-    // Default: Challenge mode
-    const suggestedRisk = topRisk
-      ? `Customers in "${targetAudience}" already accept their current workaround and will not switch for "${projTitle}".`
-      : `Target customers do not experience "${userText.slice(0, 60)}" frequently enough to pay for a dedicated solution.`;
+  private deriveTitle(text: string): string {
+    return text.length > 40 ? text.slice(0, 37) + '...' : text;
+  }
 
+  private buildUserMessage(text: string): ChatMessageItem {
     return {
-      id: `a_${Date.now() + 1}`,
-      role: 'ai',
-      text: `Let's pressure-test "${projTitle}". Compliments don't prove demand—what concrete evidence shows ${targetAudience} are losing time or money today? I drafted a high-risk assumption you can add straight to your Risk Board.`,
-      mode,
-      contextUsed: contextLabel,
-      card: {
-        type: 'risk',
-        title: 'Add High-Risk Assumption to Board',
-        body: suggestedRisk,
-        meta: 'Desirability · High Risk',
-        applied: false,
-        payload: {
-          statement: suggestedRisk,
-          dimension: 'desirability',
-          impact: 'high',
-          uncertainty: 'high',
-        },
-      },
+      id: `u_${Date.now()}`,
+      role: 'user',
+      text,
       createdAt: new Date(),
     };
-  }
-
-  private async tryGeminiReply(
-    userText: string,
-    mode: CoachMode,
-    ctx: {
-      project: IdeaProjectDocument;
-      brief: IdeaBriefDocument | null;
-      hypotheses: HypothesisDocument[];
-      verifiedCount: number;
-    } | null,
-  ): Promise<{ text: string; card?: ChatMessageCard } | null> {
-    if (!this.apiKey) return null;
-    try {
-      const cardType =
-        mode === 'Script' ? 'script' : mode === 'Synthesize' ? 'experiment' : 'risk';
-      const prompt = `You are a blunt, evidence-first startup validation coach (Strategyzer & Mom Test style).
-Mode: ${mode}
-Workspace: ${ctx ? `${ctx.project.title} (${ctx.project.category}, ${ctx.verifiedCount} verified signals)` : 'New Idea'}
-Top Risk: ${ctx?.hypotheses?.[0]?.statement || 'None yet'}
-User message: "${userText}"
-
-Reply concisely (2-3 sentences max) and include one actionable card of type "${cardType}".
-Return JSON:
-{
-  "text": string,
-  "card": {
-    "type": "${cardType}",
-    "title": string,
-    "body": string,
-    "meta": string
-  }
-}`;
-
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${this.modelName}:generateContent?key=${this.apiKey}`;
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.35,
-          },
-        }),
-      });
-      if (!res.ok) return null;
-      const data: any = await res.json();
-      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed?.text) return null;
-      return {
-        text: parsed.text,
-        card: parsed.card
-          ? {
-              ...parsed.card,
-              applied: false,
-            }
-          : undefined,
-      };
-    } catch {
-      return null;
-    }
   }
 }

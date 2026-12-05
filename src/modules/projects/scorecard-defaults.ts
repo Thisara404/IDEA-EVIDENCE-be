@@ -52,9 +52,9 @@ export const SCORECARD_DEFINITIONS: ScorecardDimension[] = [
     objective: 'Does the idea solve a meaningful, painful, repeatable problem?',
     max: 25,
     params: [
-      { id: 'pain', label: 'Pain Intensity', max: 6, score: 5, verified: true },
-      { id: 'freq', label: 'Problem Frequency', max: 5, score: 4, verified: true },
-      { id: 'workarounds', label: 'Current Workarounds', max: 4, score: 3, verified: true },
+      { id: 'pain', label: 'Pain Intensity', max: 6, score: 5, verified: false },
+      { id: 'freq', label: 'Problem Frequency', max: 5, score: 4, verified: false },
+      { id: 'workarounds', label: 'Current Workarounds', max: 4, score: 3, verified: false },
       { id: 'clarity', label: 'Clarity of Idea', max: 5, score: 4, verified: false },
       { id: 'whynow', label: '"Why Now" Factor', max: 5, score: 3, verified: false },
     ],
@@ -68,9 +68,9 @@ export const SCORECARD_DEFINITIONS: ScorecardDimension[] = [
     max: 25,
     params: [
       { id: 'niche', label: 'Defined Audience Niche', max: 5, score: 4, verified: false },
-      { id: 'emotion', label: 'Emotional Connection', max: 5, score: 4, verified: true },
+      { id: 'emotion', label: 'Emotional Connection', max: 5, score: 4, verified: false },
       { id: 'behavior', label: 'Observable Online Behavior', max: 5, score: 3, verified: false },
-      { id: 'channels', label: 'Communities & Channels', max: 5, score: 3, verified: true },
+      { id: 'channels', label: 'Communities & Channels', max: 5, score: 3, verified: false },
       { id: 'signals', label: 'Audience Signal Strength', max: 5, score: 2, verified: false },
     ],
   },
@@ -90,7 +90,7 @@ export const SCORECARD_DEFINITIONS: ScorecardDimension[] = [
         score: 1,
         verified: false,
       },
-      { id: 'other_sig', label: 'Other Signal Evidence', max: 5, score: 3, verified: true },
+      { id: 'other_sig', label: 'Other Signal Evidence', max: 5, score: 3, verified: false },
     ],
   },
   {
@@ -107,7 +107,7 @@ export const SCORECARD_DEFINITIONS: ScorecardDimension[] = [
         label: 'Monetization Channel Feasibility',
         max: 5,
         score: 4,
-        verified: true,
+        verified: false,
       },
       { id: 'pricing', label: 'Pricing Strategy Logic', max: 5, score: 3, verified: false },
     ],
@@ -153,6 +153,15 @@ export const SCORE_BENCHMARKS = {
     dims: { problem: 25, market: 25, readiness: 15, monetization: 20, founder: 15 },
   },
 } as const;
+
+/** CLARITY-X final scoring grid (mirrors getVerdict in the frontend score-utils). */
+export function getClarityVerdict(totalPercent: number): string {
+  const s = Math.max(0, Math.min(100, Math.round(totalPercent || 0)));
+  if (s >= 85) return 'Green Light';
+  if (s >= 70) return 'High Potential';
+  if (s >= 50) return 'Refine & Explore';
+  return 'Rework Required';
+}
 
 export function createDefaultScorecardMap(): ScorecardStateMap {
   const map: ScorecardStateMap = {};

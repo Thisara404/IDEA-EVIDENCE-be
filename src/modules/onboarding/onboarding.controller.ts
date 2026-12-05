@@ -6,6 +6,7 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
+import { AdminGuard } from '../../common/admin.guard';
 import { CurrentUser, RequestUser } from '../../common/current-user.decorator';
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 import { SurveyQuestionNode } from './onboarding-question-tree.data';
@@ -59,6 +60,7 @@ export class OnboardingController {
     );
   }
 
+  @UseGuards(AdminGuard)
   @Post('import-questions')
   importQuestions(@Body() body: { nodes: SurveyQuestionNode[] }) {
     return this.onboardingService.importCustomQuestionTree(body.nodes);

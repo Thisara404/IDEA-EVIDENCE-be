@@ -9,12 +9,14 @@ export type AITaskType =
   | 'framework_adaptation'
   | 'experiment_draft'
   | 'evidence_analysis'
-  | 'decision_summary';
+  | 'decision_summary'
+  | 'coach_agent';
 
 @Schema({ timestamps: true })
 export class AIInteraction {
-  @Prop({ type: Types.ObjectId, ref: 'IdeaProject', required: true, index: true })
-  projectId: Types.ObjectId;
+  // Optional: coach agent turns can happen before any workspace exists (new-idea discovery).
+  @Prop({ type: Types.ObjectId, ref: 'IdeaProject', index: true })
+  projectId?: Types.ObjectId;
 
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
@@ -28,6 +30,7 @@ export class AIInteraction {
       'experiment_draft',
       'evidence_analysis',
       'decision_summary',
+      'coach_agent',
     ],
   })
   taskType: AITaskType;

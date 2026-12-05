@@ -41,12 +41,14 @@ export class EvidenceController {
 
   @Get('evaluate/:hypothesisId')
   evaluateHypothesis(
+    @CurrentUser() user: RequestUser,
     @Param('projectId') projectId: string,
     @Param('hypothesisId') hypothesisId: string,
   ) {
-    return this.evidenceService.evaluateHypothesisEvidence(
+    return this.evidenceService.evaluateHypothesisForUser(
       projectId,
       hypothesisId,
+      user.userId,
     );
   }
 

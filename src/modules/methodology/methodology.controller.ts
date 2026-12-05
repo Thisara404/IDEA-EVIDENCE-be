@@ -8,6 +8,7 @@ import {
   Put,
   UseGuards,
 } from '@nestjs/common';
+import { AdminGuard } from '../../common/admin.guard';
 import { CurrentUser, RequestUser } from '../../common/current-user.decorator';
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 import { MethodologyService } from './methodology.service';
@@ -22,6 +23,7 @@ export class MethodologyController {
     return this.methodologyService.listFrameworks(false);
   }
 
+  @UseGuards(AdminGuard)
   @Put('methodology/frameworks')
   upsertFramework(@Body() dto: any) {
     return this.methodologyService.upsertFramework(dto);
@@ -32,6 +34,7 @@ export class MethodologyController {
     return this.methodologyService.listExperimentTemplates(false);
   }
 
+  @UseGuards(AdminGuard)
   @Put('methodology/experiment-templates')
   upsertTemplate(@Body() dto: any) {
     return this.methodologyService.upsertExperimentTemplate(dto);
