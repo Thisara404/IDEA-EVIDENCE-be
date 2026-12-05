@@ -12,6 +12,7 @@ export type CoachMode = 'Challenge' | 'Script' | 'Synthesize';
  * - experiment: proposed experiment -> ExperimentsService.createExperiment on apply
  * - brief: proposed Idea Brief edits -> ProjectsService.updateBrief on apply
  * - evidence: founder-reported observation -> EvidenceService.createEvidence on apply
+ * - workspace: scored idea story -> OnboardingService.createWorkspaceFromChatStory on apply
  */
 export type ChatCardType =
   | 'survey'
@@ -19,7 +20,8 @@ export type ChatCardType =
   | 'experiment'
   | 'script'
   | 'brief'
-  | 'evidence';
+  | 'evidence'
+  | 'workspace';
 
 export interface ChatMessageCard {
   id?: string;
@@ -55,6 +57,29 @@ export interface ChatMessageItem {
   createdAt: Date;
 }
 
+export interface IdeaStoryChecklistItem {
+  key: string;
+  label: string;
+  required: boolean;
+  filled: boolean;
+}
+
+/**
+ * The founder's idea story collected by the coach in a chat with no workspace attached.
+ * Written only by ChatService from the agent's record_idea_facts results.
+ */
+export interface IdeaDraft {
+  /** Fact key -> what the founder said (condensed, in their words). */
+  facts: Record<string, string>;
+  /** Server-computed progress for the UI (required facts first). */
+  checklist: IdeaStoryChecklistItem[];
+  complete: boolean;
+  updatedAt: Date;
+  /** Set once a workspace was created from this chat (one workspace per chat). */
+  projectId?: Types.ObjectId;
+  lastScore?: { totalPercent: number; verdict: string };
+}
+
 @Schema({ timestamps: true })
 export class ChatThread {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
@@ -77,6 +102,9 @@ export class ChatThread {
 
   @Prop({ default: false, index: true })
   isArchived: boolean;
+
+  @Prop({ type: Object })
+  ideaDraft?: IdeaDraft;
 
   @Prop({
     type: [

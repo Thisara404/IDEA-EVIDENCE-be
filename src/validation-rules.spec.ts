@@ -1,4 +1,11 @@
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { GUARDS_METADATA } from '@nestjs/common/constants';
+import * as bcrypt from 'bcryptjs';
 import { Types } from 'mongoose';
 import { DecisionsService } from './modules/decisions/decisions.service';
 import { EvidenceService } from './modules/evidence/evidence.service';
@@ -12,7 +19,8 @@ import {
   createDefaultScorecardMap,
   getClarityVerdict,
 } from './modules/projects/scorecard-defaults';
-import { AuthService } from './modules/auth/auth.service';
+import { AuthService, validateGoogleIdTokenClaims } from './modules/auth/auth.service';
+import { NotificationsController } from './modules/notifications/notifications.controller';
 import { ChatService } from './modules/chat/chat.service';
 import {
   buildHistoryContents,
@@ -26,6 +34,9 @@ import {
   MAX_PROPOSALS_PER_TURN,
 } from './modules/chat/agent/coach-tools.service';
 import { AdminGuard } from './common/admin.guard';
+import { buildCoachSystemPrompt } from './modules/chat/agent/coach-prompt';
+import { CLARITY_PARAM_IDS, mergeIdeaFacts } from './modules/chat/agent/idea-story';
+import { SCORECARD_DEFINITIONS } from './modules/projects/scorecard-defaults';
 import { computeRiskScore, isOriginVerified } from './schemas';
 
 describe('Startup Idea Validation Platform — Business Rules & Requirements Suite', () => {
@@ -567,6 +578,7 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
         {} as any,
         {} as any,
         {} as any,
+        {} as any,
       );
 
       const createdThread = await chatService.createThread(ownerId, {
@@ -783,6 +795,9 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       templates: [
         { slug: 'customer_interview', name: 'Customer Interview', bestForDimensions: ['desirability'] },
       ],
+      storyMode: false,
+      ideaDraft: null,
+      ideaDraftChanged: false,
       ...extra,
     });
 
@@ -1063,6 +1078,7 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
         hypothesesService,
         {} as any,
         {} as any,
+        {} as any,
       );
 
       const res = await chatService.applyCard(threadObjectId.toString(), 'a_1', 'c_1', ownerId);
@@ -1136,6 +1152,7 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
         {} as any,
         { create: jest.fn().mockResolvedValue(true) } as any,
         agent,
+        {} as any,
         {} as any,
         {} as any,
         {} as any,
@@ -1238,6 +1255,580 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       expect(getClarityVerdict(70)).toBe('High Potential');
       expect(getClarityVerdict(50)).toBe('Refine & Explore');
       expect(getClarityVerdict(49)).toBe('Rework Required');
+    });
+  });
+
+  describe('Account takeover & cross-user data hardening', () => {
+    const CLIENT_ID = 'test-client.apps.googleusercontent.com';
+    const nowMs = Date.UTC(2026, 11, 5);
+    const validClaims = () => ({
+      aud: CLIENT_ID,
+      iss: 'https://accounts.google.com',
+      exp: String(Math.floor(nowMs / 1000) + 600),
+      email_verified: 'true',
+      sub: '108123456789012345678',
+      email: 'Victim@Gmail.com',
+      name: 'Real Victim',
+      picture: 'https://lh3.googleusercontent.com/a/victim',
+    });
+
+    const makeAuth = (opts: { clientId?: string; existingUser?: any } = {}) => {
+      const userModel: any = {
+        findOne: jest.fn().mockImplementation((query: any) => ({
+          exec: jest.fn().mockResolvedValue(
+            opts.existingUser &&
+              ((query.email && query.email === opts.existingUser.email) ||
+                (query.googleId && query.googleId === opts.existingUser.googleId))
+              ? opts.existingUser
+              : null,
+          ),
+        })),
+        create: jest.fn().mockImplementation((doc: any) =>
+          Promise.resolve({ ...doc, _id: new Types.ObjectId(), save: jest.fn() }),
+        ),
+      };
+      const profileModel: any = {
+        findOne: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            userId: new Types.ObjectId(),
+            experienceMode: 'beginner',
+            toObject() {
+              return { experienceMode: 'beginner' };
+            },
+          }),
+        }),
+      };
+      const authService = new AuthService(
+        userModel,
+        profileModel,
+        { signAsync: jest.fn().mockResolvedValue('signed.jwt') } as any,
+        { get: jest.fn((key: string) => (key === 'GOOGLE_CLIENT_ID' ? opts.clientId ?? '' : '')) } as any,
+      );
+      return { authService, userModel };
+    };
+
+    const mockTokenInfo = (payload: any, ok = true) =>
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValue({ ok, json: async () => payload } as any);
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('accepts only Google-issued, unexpired, verified tokens minted for this app', () => {
+      const identity = validateGoogleIdTokenClaims(validClaims(), CLIENT_ID, nowMs);
+      expect(identity).toEqual({
+        googleId: '108123456789012345678',
+        email: 'victim@gmail.com',
+        name: 'Real Victim',
+        picture: 'https://lh3.googleusercontent.com/a/victim',
+      });
+      const bad: Array<[string, Record<string, any>]> = [
+        ['other app', { aud: 'attacker-app.apps.googleusercontent.com' }],
+        ['issuer', { iss: 'https://evil.example' }],
+        ['expired', { exp: String(Math.floor(nowMs / 1000) - 1) }],
+        ['unverified email', { email_verified: 'false' }],
+        ['missing sub', { sub: '' }],
+      ];
+      for (const [, override] of bad) {
+        expect(() =>
+          validateGoogleIdTokenClaims({ ...validClaims(), ...override }, CLIENT_ID, nowMs),
+        ).toThrow(UnauthorizedException);
+      }
+      expect(() => validateGoogleIdTokenClaims(validClaims(), '', nowMs)).toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('refuses Google sign-in without a verifiable ID token (no email-only takeover)', async () => {
+      const victim = { email: 'victim@gmail.com', authProvider: 'local', save: jest.fn() };
+      const { authService, userModel } = makeAuth({ clientId: CLIENT_ID, existingUser: victim });
+      const fetchSpy = jest.spyOn(global, 'fetch');
+
+      await expect(
+        authService.googleLogin({ email: 'victim@gmail.com', name: 'Attacker' } as any),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(userModel.findOne).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Without GOOGLE_CLIENT_ID the audience cannot be checked, so the server fails closed.
+      const unconfigured = makeAuth({ clientId: '' });
+      await expect(
+        unconfigured.authService.googleLogin({ idToken: 'header.payload.sig' }),
+      ).rejects.toThrow(ServiceUnavailableException);
+
+      // A token Google rejects never reaches the user lookup.
+      mockTokenInfo({ error: 'invalid_token' }, false);
+      await expect(authService.googleLogin({ idToken: 'forged' })).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(userModel.findOne).not.toHaveBeenCalled();
+    });
+
+    it('discards pre-set passwords on first verified Google link and blocks mismatched Google ids', async () => {
+      const claims = { ...validClaims(), exp: String(Math.floor(Date.now() / 1000) + 600) };
+      // An attacker pre-registered the victim's email with a password they know.
+      const attackerHash = await bcrypt.hash('attacker-knows-this', 4);
+      const preRegistered: any = {
+        _id: new Types.ObjectId(),
+        email: 'victim@gmail.com',
+        name: 'Victim',
+        authProvider: 'local',
+        passwordHash: attackerHash,
+        save: jest.fn().mockResolvedValue(true),
+      };
+      const { authService } = makeAuth({ clientId: CLIENT_ID, existingUser: preRegistered });
+      mockTokenInfo(claims);
+
+      const res = await authService.googleLogin({ idToken: 'real.google.token' });
+      expect(res.accessToken).toBe('signed.jwt');
+      expect(preRegistered.googleId).toBe(claims.sub);
+      expect(preRegistered.authProvider).toBe('google');
+      expect(preRegistered.passwordHash).not.toBe(attackerHash);
+      expect(await bcrypt.compare('attacker-knows-this', preRegistered.passwordHash)).toBe(false);
+
+      // The same email already bound to another real Google account cannot be taken over.
+      const linkedElsewhere: any = {
+        email: 'victim@gmail.com',
+        authProvider: 'google',
+        googleId: '999999999999999999999',
+        save: jest.fn(),
+      };
+      const other = makeAuth({ clientId: CLIENT_ID, existingUser: linkedElsewhere });
+      mockTokenInfo(claims);
+      await expect(other.authService.googleLogin({ idToken: 'real.google.token' })).rejects.toThrow(
+        'linked to a different Google account',
+      );
+      expect(linkedElsewhere.save).not.toHaveBeenCalled();
+    });
+
+    it('creates new Google users with an unguessable password and refuses password login for them', async () => {
+      const claims = { ...validClaims(), exp: String(Math.floor(Date.now() / 1000) + 600) };
+      const { authService, userModel } = makeAuth({ clientId: CLIENT_ID });
+      mockTokenInfo(claims);
+      await authService.googleLogin({ idToken: 'real.google.token' });
+      const created = userModel.create.mock.calls[0][0];
+      expect(created.googleId).toBe(claims.sub);
+      expect(await bcrypt.compare(claims.sub, created.passwordHash)).toBe(false);
+
+      // Legacy Google accounts were hashed from guessable values such as "google_<email>".
+      const legacy: any = {
+        email: 'demo@gmail.com',
+        authProvider: 'google',
+        googleId: 'google_demo@gmail.com',
+        passwordHash: await bcrypt.hash('google_demo@gmail.com', 4),
+      };
+      const legacyAuth = makeAuth({ existingUser: legacy });
+      await expect(
+        legacyAuth.authService.login({ email: 'demo@gmail.com', password: 'google_demo@gmail.com' }),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('restricts the cross-user journey tracker and reminder trigger to admins', () => {
+      const guards: any[] = Reflect.getMetadata(GUARDS_METADATA, NotificationsController) || [];
+      expect(guards).toContain(AdminGuard);
+    });
+  });
+
+  describe('Idea story in chat: guided interview, CLARITY-X scoring & workspace creation', () => {
+    const fullStory = {
+      idea: 'An app that predicts when small dental clinics will run out of consumables.',
+      targetCustomer: 'Practice managers at 1-3 chair dental clinics in Colombo',
+      problem: 'They discover stockouts mid-procedure and rush-order at premium prices.',
+      currentAlternatives: 'Paper checklists and calling the supplier when something runs out',
+      stage: 'Just an idea',
+      businessModel: 'Monthly subscription per clinic',
+      founderFit: 'My sister runs a dental clinic and I am a backend developer',
+      evidenceSoFar: 'None yet',
+    };
+
+    const makeStoryTools = () =>
+      new CoachToolsService(
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+
+    const storyCtx = (extra: Partial<CoachToolContext> = {}): CoachToolContext => ({
+      userId: ownerId,
+      threadId: 'thread_story',
+      founderMessages: [],
+      proposals: [],
+      templates: [],
+      storyMode: true,
+      ideaDraft: null,
+      ideaDraftChanged: false,
+      ...extra,
+    });
+
+    const allScores = (score = 3) =>
+      CLARITY_PARAM_IDS.map((paramId) => ({ paramId, score, reason: `Reason for ${paramId}` }));
+
+    const scoreArgs = (extra: Record<string, unknown> = {}) => ({
+      workspaceName: 'DentFlow',
+      tagline: 'Clinic Inventory Tracker',
+      oneLiner: 'Predicts consumable stockouts for small dental clinics.',
+      category: 'software',
+      stage: 'idea',
+      scores: allScores(),
+      hypotheses: [
+        {
+          statement: 'Practice managers hit a stockout at least monthly.',
+          dimension: 'desirability',
+          impact: 'high',
+          uncertainty: 'high',
+        },
+      ],
+      ...extra,
+    });
+
+    it('rejects placeholder facts so the agent still asks about them', async () => {
+      // Seen live: one sentence about the idea came back with filler for facts the founder never gave.
+      const tools = makeStoryTools();
+      const ctx = storyCtx();
+      const res = await tools.execute(
+        'record_idea_facts',
+        {
+          facts: {
+            idea: fullStory.idea,
+            evidenceSoFar: 'None yet mentioned',
+            founderFit: 'Dental clinic owners (implied or unstated)',
+            businessModel: 'Unknown',
+            currentAlternatives: 'N/A',
+            problem: '??',
+          },
+        },
+        ctx,
+      );
+      expect(res.trace.ok).toBe(true);
+      expect(res.response.recorded).toEqual(['idea']);
+      expect(String(res.response.notSaved)).toContain('evidenceSoFar');
+      expect(ctx.ideaDraft?.facts).toEqual({ idea: fullStory.idea });
+      expect(ctx.ideaDraft?.checklist.find((c) => c.key === 'founderFit')?.filled).toBe(false);
+
+      // Only placeholders: the call fails with guidance and nothing changes.
+      const onlyFiller = await tools.execute(
+        'record_idea_facts',
+        { facts: { founderFit: 'Not stated' } },
+        storyCtx(),
+      );
+      expect(onlyFiller.trace.ok).toBe(false);
+      expect(String(onlyFiller.response.error)).toContain('Leave a fact out');
+
+      // Real answers that happen to be negative are still accepted.
+      const negative = mergeIdeaFacts(null, {
+        evidenceSoFar: 'None yet',
+        currentAlternatives: 'Nothing, they rely on WhatsApp and Google Drive links',
+      });
+      expect(negative.recorded).toEqual(['evidenceSoFar', 'currentAlternatives']);
+      expect(negative.rejected).toEqual([]);
+    });
+
+    it('records only stated facts, tracks missing required facts, and is limited to story mode', async () => {
+      const tools = makeStoryTools();
+      expect(tools.declarations(storyCtx()).map((d) => d.name)).toEqual(
+        expect.arrayContaining(['record_idea_facts', 'score_idea_and_propose_workspace']),
+      );
+      expect(tools.declarations(storyCtx({ storyMode: false })).map((d) => d.name)).not.toContain(
+        'record_idea_facts',
+      );
+
+      const ctx = storyCtx();
+      const partial = await tools.execute(
+        'record_idea_facts',
+        { facts: { idea: fullStory.idea, targetCustomer: '  ', madeUpKey: 'ignored' } },
+        ctx,
+      );
+      expect(partial.trace.ok).toBe(true);
+      expect(partial.response.recorded).toEqual(['idea']);
+      expect(partial.response.complete).toBe(false);
+      expect((partial.response.missingRequired as any[]).map((m) => m.key)).toContain('targetCustomer');
+      expect(ctx.ideaDraftChanged).toBe(true);
+      expect(ctx.ideaDraft?.facts).toEqual({ idea: fullStory.idea });
+      expect(ctx.ideaDraft?.checklist.find((c) => c.key === 'idea')?.filled).toBe(true);
+
+      const rest = await tools.execute('record_idea_facts', { facts: fullStory }, ctx);
+      expect(rest.response.complete).toBe(true);
+
+      // Workspace mode and chats that already produced a workspace cannot use story tools.
+      const attached = await tools.execute(
+        'record_idea_facts',
+        { facts: { idea: 'x' } },
+        storyCtx({ storyMode: false, defaultProjectId: projectId.toString() }),
+      );
+      expect(attached.trace.ok).toBe(false);
+      const done = await tools.execute(
+        'record_idea_facts',
+        { facts: { idea: 'another idea entirely' } },
+        storyCtx({ ideaDraft: { ...mergeIdeaFacts(null, fullStory).draft, projectId } }),
+      );
+      expect(String(done.response.error)).toContain('already created');
+    });
+
+    it('scores a complete story on all 20 parameters as unverified and proposes one workspace card', async () => {
+      const tools = makeStoryTools();
+      const incomplete = await tools.execute(
+        'score_idea_and_propose_workspace',
+        scoreArgs(),
+        storyCtx({ ideaDraft: mergeIdeaFacts(null, { idea: fullStory.idea }).draft }),
+      );
+      expect(String(incomplete.response.error)).toContain('not complete');
+
+      const ctx = storyCtx({ ideaDraft: mergeIdeaFacts(null, fullStory).draft });
+      const missingParams = await tools.execute(
+        'score_idea_and_propose_workspace',
+        scoreArgs({ scores: allScores().slice(0, 19) }),
+        ctx,
+      );
+      expect(String(missingParams.response.error)).toContain('Missing: diff');
+
+      // Over-max scores are clamped (pain max 6), and a story never yields verified points.
+      const scores = allScores(3).map((s) => (s.paramId === 'pain' ? { ...s, score: 99 } : s));
+      const res = await tools.execute('score_idea_and_propose_workspace', scoreArgs({ scores }), ctx);
+      expect(res.trace.ok).toBe(true);
+      const card = ctx.proposals[0];
+      expect(card.type).toBe('workspace');
+      expect(card.payload?.scorecard.problem.pain).toEqual({ score: 6, verified: false });
+      const allUnverified = SCORECARD_DEFINITIONS.every((d) =>
+        d.params.every((p) => card.payload?.scorecard[d.key][p.id].verified === false),
+      );
+      expect(allUnverified).toBe(true);
+      // 19 params at 3 + pain at 6 = 63
+      expect(res.response.totalPercent).toBe(63);
+      expect(res.response.verdict).toBe('Refine & Explore');
+      expect(card.meta).toBe('CLARITY-X 63% · Refine & Explore');
+      expect(card.payload?.title).toBe('DentFlow — Clinic Inventory Tracker');
+      expect(ctx.ideaDraft?.lastScore).toEqual({ totalPercent: 63, verdict: 'Refine & Explore' });
+
+      const second = await tools.execute('score_idea_and_propose_workspace', scoreArgs(), ctx);
+      expect(String(second.response.error)).toContain('already included');
+    });
+
+    it('switches the system prompt to the idea story interview when no workspace is attached', () => {
+      const prompt = buildCoachSystemPrompt({
+        mode: 'Challenge',
+        snapshot: null,
+        ideaDraft: mergeIdeaFacts(null, { idea: fullStory.idea }).draft,
+        today: '2026-12-05',
+      });
+      expect(prompt).toContain('IDEA STORY MODE');
+      expect(prompt).toContain(fullStory.idea);
+      expect(prompt).toContain('Target customer [targetCustomer, required]: (missing)');
+      expect(prompt).not.toContain('CHALLENGE mode');
+    });
+
+    const makeWorkspaceChat = (overrides: { threadClaimMatched?: number; createFails?: boolean } = {}) => {
+      const threadObjectId = new Types.ObjectId();
+      const scored = { ...mergeIdeaFacts(null, fullStory).draft };
+      const card = {
+        id: 'c_ws',
+        type: 'workspace',
+        title: 'Create workspace: DentFlow',
+        body: 'Predicts stockouts',
+        applied: false,
+        payload: {
+          title: 'DentFlow — Clinic Inventory Tracker',
+          oneLiner: 'Predicts consumable stockouts for small dental clinics.',
+          valueProposition: 'Never run out mid-procedure.',
+          category: 'software',
+          stage: 'not-a-stage',
+          facts: { ...fullStory, pricing: 'LKR 5,000 / month' },
+          // Tampered values in storage are clamped and forced unverified on apply.
+          scorecard: { problem: { pain: { score: 50, verified: true } } },
+          totalPercent: 40,
+          verdict: 'Rework Required',
+          hypotheses: [
+            { statement: 'Managers hit a stockout monthly.', dimension: 'desirability', impact: 'high', uncertainty: 'bogus' },
+            { statement: 'short' },
+          ],
+        },
+      };
+      const threadDoc: any = {
+        _id: threadObjectId,
+        userId: new Types.ObjectId(ownerId),
+        ideaDraft: scored,
+        messages: [{ id: 'a_ws', role: 'ai', text: 'Scored', cards: [card] }],
+      };
+      const updateOne = jest.fn().mockImplementation((filter: any) => ({
+        exec: jest.fn().mockResolvedValue({
+          matchedCount:
+            filter['ideaDraft.projectId'] === null ? (overrides.threadClaimMatched ?? 1) : 1,
+        }),
+      }));
+      const threadModel: any = {
+        findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(threadDoc) }),
+        updateOne,
+      };
+      const onboardingService: any = {
+        createWorkspaceFromChatStory: overrides.createFails
+          ? jest.fn().mockRejectedValue(new Error('db down'))
+          : jest.fn().mockImplementation((_u: string, input: any) => Promise.resolve({ _id: input.projectId })),
+      };
+      const chatService = new ChatService(
+        threadModel,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { isAvailable: false } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        onboardingService,
+      );
+      return { chatService, threadModel, updateOne, onboardingService, threadObjectId };
+    };
+
+    it('creates the workspace from the stored story once, re-validated, and attaches it to the chat', async () => {
+      const { chatService, updateOne, onboardingService, threadObjectId } = makeWorkspaceChat();
+      const res = await chatService.applyCard(threadObjectId.toString(), 'a_ws', 'c_ws', ownerId);
+
+      expect(onboardingService.createWorkspaceFromChatStory).toHaveBeenCalledTimes(1);
+      const [userArg, input] = onboardingService.createWorkspaceFromChatStory.mock.calls[0];
+      expect(userArg).toBe(ownerId);
+      expect(input.title).toBe('DentFlow — Clinic Inventory Tracker');
+      expect(input.stage).toBe('idea');
+      expect(input.scorecard.problem.pain).toEqual({ score: 6, verified: false });
+      expect(input.scorecard.founder.diff).toEqual({ score: 0, verified: false });
+      expect(input.hypotheses).toHaveLength(1);
+      expect(input.hypotheses[0].uncertainty).toBe('high');
+      expect(input.brief.targetAudience).toBe(fullStory.targetCustomer);
+      expect(input.brief.revenueHypothesis).toBe('Monthly subscription per clinic — Pricing: LKR 5,000 / month');
+      expect(input.brief.clarificationQa.map((qa: any) => qa.question)).toContain('Founder fit');
+
+      // The thread was claimed with the same pre-allocated id before creation...
+      const claimCall = updateOne.mock.calls.find((c: any[]) => c[0]['ideaDraft.projectId'] === null);
+      expect(claimCall[1].$set['ideaDraft.projectId']).toEqual(input.projectId);
+      // ...and the new workspace is attached so the conversation continues with its context.
+      const attachCall = updateOne.mock.calls.find((c: any[]) => c[1]?.$set?.mentionProjectId);
+      expect(attachCall[1].$set.mentionProjectId).toEqual(input.projectId);
+      expect(res.result).toEqual(
+        expect.objectContaining({ kind: 'workspace', projectId: input.projectId.toString() }),
+      );
+    });
+
+    it('refuses a second workspace per chat and releases claims when creation fails', async () => {
+      const lost = makeWorkspaceChat({ threadClaimMatched: 0 });
+      await expect(
+        lost.chatService.applyCard(lost.threadObjectId.toString(), 'a_ws', 'c_ws', ownerId),
+      ).rejects.toThrow('already created');
+      expect(lost.onboardingService.createWorkspaceFromChatStory).not.toHaveBeenCalled();
+      // The card claim was released.
+      expect(
+        lost.updateOne.mock.calls.some(
+          (c: any[]) => c[1]?.$set?.['messages.$[m].cards.$[c].applied'] === false,
+        ),
+      ).toBe(true);
+
+      const failing = makeWorkspaceChat({ createFails: true });
+      await expect(
+        failing.chatService.applyCard(failing.threadObjectId.toString(), 'a_ws', 'c_ws', ownerId),
+      ).rejects.toThrow('db down');
+      expect(
+        failing.updateOne.mock.calls.some((c: any[]) => c[1]?.$unset?.['ideaDraft.projectId'] === ''),
+      ).toBe(true);
+    });
+
+    it('persists the idea story the agent recorded during a reply', async () => {
+      const threadDoc: any = {
+        _id: new Types.ObjectId(),
+        userId: new Types.ObjectId(ownerId),
+        mode: 'Challenge',
+        messages: [],
+        save: jest.fn().mockResolvedValue(true),
+        markModified: jest.fn(),
+      };
+      const draft = mergeIdeaFacts(null, { idea: fullStory.idea }).draft;
+      const agent: any = {
+        isAvailable: true,
+        run: jest.fn().mockResolvedValue({
+          text: 'Who exactly feels this pain?',
+          cards: [],
+          toolTrace: [{ name: 'record_idea_facts', ok: true }],
+          contextUsed: 'Idea Discovery',
+          steps: 2,
+          usage: { promptTokens: 1, outputTokens: 1, totalTokens: 2 },
+          modelName: 'gemini-test',
+          ideaDraft: draft,
+        }),
+      };
+      const chatService = new ChatService(
+        { findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(threadDoc) }) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { create: jest.fn().mockResolvedValue(true) } as any,
+        agent,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+      await chatService.sendMessage(threadDoc._id.toString(), ownerId, { text: fullStory.idea });
+      expect(agent.run.mock.calls[0][0].ideaDraft).toBeNull();
+      expect(threadDoc.ideaDraft.facts).toEqual({ idea: fullStory.idea });
+      expect(threadDoc.markModified).toHaveBeenCalledWith('ideaDraft');
+      expect(threadDoc.save).toHaveBeenCalled();
+    });
+
+    it('builds the workspace with the story scorecard and rolls back when a core record fails', async () => {
+      const newProjectId = new Types.ObjectId();
+      const projectModel: any = {
+        create: jest.fn().mockImplementation((doc: any) => Promise.resolve({ ...doc })),
+        deleteOne: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({}) }),
+      };
+      const briefModel: any = {
+        create: jest.fn().mockRejectedValue(new Error('brief validation failed')),
+        deleteMany: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({}) }),
+      };
+      const hypothesisModel: any = {
+        insertMany: jest.fn(),
+        deleteMany: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({}) }),
+      };
+      const methodologyService: any = { generateProjectRecommendations: jest.fn() };
+      const onboarding = new OnboardingService(
+        {} as any,
+        {} as any,
+        {} as any,
+        projectModel,
+        briefModel,
+        hypothesisModel,
+        methodologyService,
+      );
+      const scorecard = { problem: { pain: { score: 4, verified: false } } };
+      await expect(
+        onboarding.createWorkspaceFromChatStory(ownerId, {
+          projectId: newProjectId,
+          title: 'DentFlow — Clinic Inventory Tracker',
+          shortSummary: 'Predicts stockouts',
+          category: 'software',
+          stage: 'idea',
+          scorecard,
+          brief: {
+            rawDescription: 'x',
+            problemStatement: 'x',
+            targetAudience: 'x',
+            valueProposition: 'x',
+            existingAlternatives: 'x',
+            revenueHypothesis: 'x',
+            keyConstraints: '',
+            clarificationQa: [],
+          },
+          hypotheses: [],
+        }),
+      ).rejects.toThrow('brief validation failed');
+      expect(projectModel.create).toHaveBeenCalledWith(
+        expect.objectContaining({ _id: newProjectId, scorecard, status: 'active' }),
+      );
+      expect(projectModel.deleteOne).toHaveBeenCalledWith({ _id: newProjectId });
+      expect(methodologyService.generateProjectRecommendations).not.toHaveBeenCalled();
     });
   });
 });

@@ -23,12 +23,14 @@ import {
   HypothesisDocument,
   IdeaBrief,
   IdeaBriefDocument,
+  IdeaDraft,
   IdeaProject,
   IdeaProjectDocument,
 } from '../../schemas';
 import { EvidenceService } from '../evidence/evidence.service';
 import { ExperimentsService } from '../experiments/experiments.service';
 import { HypothesesService } from '../hypotheses/hypotheses.service';
+import { ChatStoryWorkspaceInput, OnboardingService } from '../onboarding/onboarding.service';
 import { ProjectsService } from '../projects/projects.service';
 import {
   CoachAgentInput,
@@ -36,6 +38,13 @@ import {
   CoachAgentService,
 } from './agent/coach-agent.service';
 import { newCardId } from './agent/coach-tools.service';
+import {
+  IDEA_FACTS,
+  normalizeCategory,
+  normalizeStage,
+  normalizeStoryHypotheses,
+  sanitizeStoryScorecard,
+} from './agent/idea-story';
 
 export interface CreateThreadDto {
   initialPrompt?: string;
@@ -63,7 +72,13 @@ export interface UpdateThreadDto {
 export const LEGACY_CARD_ID = 'legacy';
 
 const COACH_MODES: CoachMode[] = ['Challenge', 'Script', 'Synthesize'];
-const APPLICABLE_CARD_TYPES: ChatCardType[] = ['risk', 'experiment', 'brief', 'evidence'];
+const APPLICABLE_CARD_TYPES: ChatCardType[] = [
+  'risk',
+  'experiment',
+  'brief',
+  'evidence',
+  'workspace',
+];
 const MAX_MESSAGE_CHARS = 8000;
 
 type FallbackContext = {
@@ -95,6 +110,7 @@ export class ChatService {
     private readonly hypothesesService: HypothesesService,
     private readonly experimentsService: ExperimentsService,
     private readonly evidenceService: EvidenceService,
+    private readonly onboardingService: OnboardingService,
   ) {}
 
   async listThreads(userId: string) {
@@ -137,15 +153,17 @@ export class ChatService {
     }
 
     const userMessage = this.buildUserMessage(cleanPrompt);
-    const aiMessage = await this.composeReply({
+    const reply = await this.composeReply({
       userId,
       threadId: thread._id.toString(),
       mode,
       history: [],
       userText: cleanPrompt,
       attachedProjectId: mentionId?.toString(),
+      ideaDraft: null,
     });
-    thread.messages.push(userMessage, aiMessage);
+    thread.messages.push(userMessage, reply.message);
+    this.applyIdeaDraft(thread, reply.ideaDraft);
     await thread.save();
     return thread;
   }
@@ -193,15 +211,17 @@ export class ChatService {
     }
 
     thread.messages.push(this.buildUserMessage(cleanText));
-    const aiMessage = await this.composeReply({
+    const reply = await this.composeReply({
       userId,
       threadId: thread._id.toString(),
       mode: activeMode,
       history,
       userText: cleanText,
       attachedProjectId: thread.mentionProjectId?.toString(),
+      ideaDraft: thread.ideaDraft || null,
     });
-    thread.messages.push(aiMessage);
+    thread.messages.push(reply.message);
+    this.applyIdeaDraft(thread, reply.ideaDraft);
 
     await thread.save();
     return thread;
@@ -229,6 +249,9 @@ export class ChatService {
     }
     if (card.applied) {
       throw new BadRequestException('This suggestion was already applied');
+    }
+    if (card.type === 'workspace') {
+      return this.applyWorkspaceCard(thread, messageId, cardId, card, userId);
     }
     const projectId = String(card.payload?.projectId || thread.mentionProjectId || '');
     if (!projectId) {
@@ -290,22 +313,27 @@ export class ChatService {
   // Reply composition
   // ---------------------------------------------------------------------------
 
-  private async composeReply(input: CoachAgentInput): Promise<ChatMessageItem> {
+  private async composeReply(
+    input: CoachAgentInput,
+  ): Promise<{ message: ChatMessageItem; ideaDraft?: IdeaDraft }> {
     const startedAt = Date.now();
     if (this.coachAgent.isAvailable) {
       try {
         const output = await this.coachAgent.run(input);
         void this.recordInteraction(input, Date.now() - startedAt, output);
         return {
-          id: `a_${Date.now()}`,
-          role: 'ai',
-          text: output.text,
-          mode: input.mode,
-          contextUsed: output.contextUsed,
-          cards: output.cards,
-          toolTrace: output.toolTrace,
-          provider: 'gemini',
-          createdAt: new Date(),
+          message: {
+            id: `a_${Date.now()}`,
+            role: 'ai',
+            text: output.text,
+            mode: input.mode,
+            contextUsed: output.contextUsed,
+            cards: output.cards,
+            toolTrace: output.toolTrace,
+            provider: 'gemini',
+            createdAt: new Date(),
+          },
+          ideaDraft: output.ideaDraft,
         };
       } catch (err: any) {
         this.logger.warn(
@@ -316,7 +344,17 @@ export class ChatService {
 
     const fallback = await this.buildFallbackReply(input);
     void this.recordInteraction(input, Date.now() - startedAt, null);
-    return fallback;
+    return { message: fallback };
+  }
+
+  /** Persists the idea story returned by the agent (keeps a workspace link already made). */
+  private applyIdeaDraft(thread: ChatThreadDocument, draft: IdeaDraft | undefined) {
+    if (!draft) return;
+    thread.ideaDraft = {
+      ...draft,
+      ...(thread.ideaDraft?.projectId ? { projectId: thread.ideaDraft.projectId } : {}),
+    };
+    thread.markModified('ideaDraft');
   }
 
   private async recordInteraction(
@@ -342,6 +380,7 @@ export class ChatService {
               steps: output.steps,
               tools: output.toolTrace.map((t) => `${t.name}${t.ok ? '' : ':error'}`),
               cards: output.cards.map((c) => c.type),
+              storyComplete: output.ideaDraft?.complete,
               promptTokens: output.usage.promptTokens,
               outputTokens: output.usage.outputTokens,
             }
@@ -510,6 +549,131 @@ export class ChatService {
   // ---------------------------------------------------------------------------
   // Card execution
   // ---------------------------------------------------------------------------
+
+  /**
+   * Creates the validation workspace from a scored idea story. One workspace per chat: the
+   * thread's idea draft is claimed atomically with a pre-allocated project id before anything
+   * is written, and every claim is released if creation fails.
+   */
+  private async applyWorkspaceCard(
+    thread: ChatThreadDocument,
+    messageId: string,
+    cardId: string,
+    card: ChatMessageCard,
+    userId: string,
+  ) {
+    if (thread.ideaDraft?.projectId) {
+      throw new BadRequestException('A workspace was already created from this chat');
+    }
+    const claimedCard = await this.setCardAppliedFlag(thread._id, messageId, cardId, false, true);
+    if (!claimedCard) {
+      throw new BadRequestException('This suggestion was already applied');
+    }
+
+    const projectObjectId = new Types.ObjectId();
+    const claimedThread = await this.threadModel
+      .updateOne(
+        { _id: thread._id, 'ideaDraft.projectId': null },
+        { $set: { 'ideaDraft.projectId': projectObjectId } },
+        { timestamps: false },
+      )
+      .exec();
+    if (!claimedThread?.matchedCount) {
+      await this.setCardAppliedFlag(thread._id, messageId, cardId, false, false);
+      throw new BadRequestException('A workspace was already created from this chat');
+    }
+
+    const input = this.buildWorkspaceInput(card, projectObjectId);
+    try {
+      await this.onboardingService.createWorkspaceFromChatStory(userId, input);
+    } catch (err) {
+      await Promise.all([
+        this.threadModel
+          .updateOne(
+            { _id: thread._id },
+            { $unset: { 'ideaDraft.projectId': '' } },
+            { timestamps: false },
+          )
+          .exec(),
+        this.setCardAppliedFlag(thread._id, messageId, cardId, false, false),
+      ]);
+      throw err;
+    }
+
+    const result = {
+      kind: 'workspace',
+      projectId: projectObjectId.toString(),
+      title: input.title,
+      scorePercent: Number(card.payload?.totalPercent) || 0,
+      verdict: String(card.payload?.verdict || ''),
+    };
+    // Attach the new workspace so the conversation continues with its context.
+    await this.threadModel
+      .updateOne(
+        { _id: thread._id },
+        {
+          $set: {
+            mentionProjectId: projectObjectId,
+            'messages.$[m].cards.$[c].appliedAt': new Date(),
+            'messages.$[m].cards.$[c].result': result,
+          },
+        },
+        { arrayFilters: this.cardArrayFilters(messageId, cardId, false) },
+      )
+      .exec();
+
+    const updated = await this.threadModel.findById(thread._id).exec();
+    return { thread: updated, result };
+  }
+
+  /** Maps a workspace card's stored payload to the onboarding workspace input (re-validated). */
+  private buildWorkspaceInput(
+    card: ChatMessageCard,
+    projectId: Types.ObjectId,
+  ): ChatStoryWorkspaceInput {
+    const p = card.payload || {};
+    const facts: Record<string, string> =
+      p.facts && typeof p.facts === 'object' ? (p.facts as Record<string, string>) : {};
+    const fact = (key: string) => (typeof facts[key] === 'string' ? facts[key].trim() : '');
+    const oneLiner = String(p.oneLiner || '').trim();
+    const join = (parts: string[], sep: string) => parts.filter(Boolean).join(sep);
+
+    return {
+      projectId,
+      title: String(p.title || p.workspaceName || 'New Validation Workspace').slice(0, 120),
+      shortSummary: (oneLiner || fact('idea')).slice(0, 240),
+      category: normalizeCategory(p.category),
+      stage: normalizeStage(p.stage),
+      scorecard: sanitizeStoryScorecard(p.scorecard),
+      brief: {
+        rawDescription: join([fact('idea'), oneLiner && oneLiner !== fact('idea') ? oneLiner : ''], '\n'),
+        problemStatement: join(
+          [fact('problem'), fact('frequency') && `Frequency: ${fact('frequency')}`],
+          ' ',
+        ),
+        targetAudience: fact('targetCustomer'),
+        valueProposition: String(p.valueProposition || oneLiner).slice(0, 300),
+        existingAlternatives: fact('currentAlternatives'),
+        revenueHypothesis: join(
+          [fact('businessModel'), fact('pricing') && `Pricing: ${fact('pricing')}`],
+          ' — ',
+        ),
+        keyConstraints: join(
+          [
+            fact('timeCommitment') && `Time: ${fact('timeCommitment')}`,
+            fact('goal30Days') && `30-day goal: ${fact('goal30Days')}`,
+          ],
+          ' · ',
+        ),
+        clarificationQa: IDEA_FACTS.filter((f) => fact(f.key)).map((f) => ({
+          question: f.label,
+          answer: fact(f.key),
+        })),
+      },
+      hypotheses: normalizeStoryHypotheses(p.hypotheses),
+      founderGoal: fact('goal30Days') || undefined,
+    };
+  }
 
   private async executeCard(
     card: ChatMessageCard,

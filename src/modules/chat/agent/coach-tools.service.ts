@@ -18,6 +18,7 @@ import {
   EvidenceOriginType,
   Hypothesis,
   HypothesisDocument,
+  IdeaDraft,
   isOriginVerified,
   RiskLevel,
 } from '../../../schemas';
@@ -31,6 +32,19 @@ import {
   getClarityVerdict,
 } from '../../projects/scorecard-defaults';
 import { GeminiFunctionDeclaration } from './gemini.client';
+import {
+  buildScoredIdea,
+  CLARITY_PARAM_IDS,
+  clarityRubricText,
+  IDEA_FACTS,
+  mergeIdeaFacts,
+  missingRequiredFacts,
+  normalizeCategory,
+  normalizeStage,
+  normalizeStoryHypotheses,
+  STORY_CATEGORIES,
+  STORY_STAGES,
+} from './idea-story';
 
 export interface CoachTemplateOption {
   slug: string;
@@ -52,6 +66,11 @@ export interface CoachToolContext {
   /** Approval cards proposed during this turn. */
   proposals: ChatMessageCard[];
   templates: CoachTemplateOption[];
+  /** True when no workspace is attached: the coach completes and scores the idea story. */
+  storyMode: boolean;
+  /** The thread's idea story; story tools update it and ChatService persists it. */
+  ideaDraft: IdeaDraft | null;
+  ideaDraftChanged: boolean;
 }
 
 export interface CoachToolResult {
@@ -183,7 +202,7 @@ export class CoachToolsService {
       templateSlugParam.enum = ctx.templates.map((t) => t.slug);
     }
 
-    return [
+    const tools: GeminiFunctionDeclaration[] = [
       {
         name: 'list_workspaces',
         description:
@@ -397,6 +416,95 @@ export class CoachToolsService {
         },
       },
     ];
+    return ctx.storyMode ? [...tools, ...this.storyDeclarations()] : tools;
+  }
+
+  /** Tools for completing and scoring a new idea story (only when no workspace is attached). */
+  private storyDeclarations(): GeminiFunctionDeclaration[] {
+    const factProperties: Record<string, unknown> = {};
+    for (const f of IDEA_FACTS) {
+      factProperties[f.key] = { type: 'string', description: f.hint };
+    }
+    return [
+      {
+        name: 'record_idea_facts',
+        description:
+          "Save facts about the founder's idea that they stated in this chat, condensed in their own words. Call it whenever their message adds or corrects facts. Never infer or invent facts they did not say, and never fill a gap with a placeholder such as \"not mentioned\", \"unknown\" or \"(implied)\": leave the key out, because a missing fact is what you ask about next. Returns which required facts are still missing.",
+        parameters: {
+          type: 'object',
+          properties: {
+            facts: {
+              type: 'object',
+              description:
+                'Only include keys the founder actually covered. Omit everything else; do not guess a value from the idea itself (e.g. do not assume founder fit or evidence).',
+              properties: factProperties,
+            },
+          },
+          required: ['facts'],
+        },
+      },
+      {
+        name: 'score_idea_and_propose_workspace',
+        description: `Score the completed idea story on all 20 CLARITY-X parameters and propose a "Create Workspace" card. Only call it when record_idea_facts reports complete: true. Score strictly from what the founder told you: unknown or vague = low; landing, waitlist, other_sig and signals are 0-1 unless the founder reported real signals. Each reason (max 140 chars) must point to what the founder said or what is missing. Rubric:
+${clarityRubricText()}`,
+        parameters: {
+          type: 'object',
+          properties: {
+            workspaceName: {
+              type: 'string',
+              description: 'Short brandable workspace name, max 28 characters (e.g. "DentFlow").',
+            },
+            tagline: {
+              type: 'string',
+              description: 'What it is in 2-6 words (e.g. "Clinic Inventory Tracker").',
+            },
+            oneLiner: { type: 'string', description: 'One sentence: who it helps and how.' },
+            valueProposition: { type: 'string', description: 'One-sentence value proposition.' },
+            category: { type: 'string', enum: STORY_CATEGORIES },
+            stage: { type: 'string', enum: STORY_STAGES },
+            scores: {
+              type: 'array',
+              description: 'Exactly one entry per CLARITY-X parameter (20 entries).',
+              items: {
+                type: 'object',
+                properties: {
+                  paramId: { type: 'string', enum: CLARITY_PARAM_IDS },
+                  score: { type: 'integer' },
+                  reason: { type: 'string' },
+                },
+                required: ['paramId', 'score', 'reason'],
+              },
+            },
+            hypotheses: {
+              type: 'array',
+              description:
+                'Riskiest testable assumptions from the story, ideally one desirability, one viability, and one feasibility (max 5).',
+              items: {
+                type: 'object',
+                properties: {
+                  statement: { type: 'string' },
+                  dimension: { type: 'string', enum: [...DIMENSIONS] },
+                  impact: { type: 'string', enum: [...RISK_LEVELS] },
+                  uncertainty: { type: 'string', enum: [...RISK_LEVELS] },
+                  successCriterion: { type: 'string' },
+                  recommendedTestMethod: { type: 'string' },
+                },
+                required: ['statement', 'dimension', 'impact', 'uncertainty'],
+              },
+            },
+          },
+          required: [
+            'workspaceName',
+            'tagline',
+            'oneLiner',
+            'category',
+            'stage',
+            'scores',
+            'hypotheses',
+          ],
+        },
+      },
+    ];
   }
 
   // ---------------------------------------------------------------------------
@@ -453,6 +561,10 @@ export class CoachToolsService {
         return this.draftOutreachScript(args, ctx);
       case 'propose_idea_assessment':
         return this.proposeIdeaAssessment(args, ctx);
+      case 'record_idea_facts':
+        return this.recordIdeaFacts(args, ctx);
+      case 'score_idea_and_propose_workspace':
+        return this.scoreIdeaAndProposeWorkspace(args, ctx);
       default:
         throw new BadRequestException(`Unknown tool "${name}"`);
     }
@@ -964,6 +1076,143 @@ export class CoachToolsService {
       payload: { ideaSummary },
     };
     return { response: this.addProposal(ctx, card), summary: 'suggested Idea Assessment' };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Idea story tools (no workspace attached)
+  // ---------------------------------------------------------------------------
+
+  private ensureStoryMode(ctx: CoachToolContext) {
+    if (!ctx.storyMode) {
+      throw new BadRequestException(
+        'Idea story tools are only for new ideas in chats without an attached workspace.',
+      );
+    }
+    if (ctx.ideaDraft?.projectId) {
+      throw new BadRequestException(
+        'A workspace was already created from this chat. For a different idea, ask the founder to start a new chat.',
+      );
+    }
+  }
+
+  private async recordIdeaFacts(args: Record<string, unknown>, ctx: CoachToolContext) {
+    this.ensureStoryMode(ctx);
+    const incoming = args.facts && typeof args.facts === 'object' ? (args.facts as Record<string, unknown>) : {};
+    const { draft, recorded, rejected } = mergeIdeaFacts(ctx.ideaDraft, incoming);
+    const placeholderNote = rejected.length
+      ? `Not saved (${rejected.join(', ')}): placeholders such as "not mentioned", "unknown" or "implied" are not facts. Leave a fact out until the founder covers it, then ask them about it.`
+      : undefined;
+    if (recorded.length === 0) {
+      throw new BadRequestException(
+        placeholderNote ||
+          `No recognised facts. Use these keys with the founder's own words: ${IDEA_FACTS.map((f) => f.key).join(', ')}.`,
+      );
+    }
+    ctx.ideaDraft = draft;
+    ctx.ideaDraftChanged = true;
+    const missing = missingRequiredFacts(draft.facts);
+    return {
+      response: {
+        recorded,
+        ...(placeholderNote ? { notSaved: placeholderNote } : {}),
+        complete: draft.complete,
+        missingRequired: missing.map((f) => ({ key: f.key, label: f.label, whatToAsk: f.hint })),
+        missingOptional: IDEA_FACTS.filter((f) => !f.required && !draft.facts[f.key]).map((f) => f.key),
+        next: draft.complete
+          ? 'Story complete: call score_idea_and_propose_workspace now.'
+          : 'Ask about the most important missing required fact (one or two questions).',
+      },
+      summary: `recorded ${recorded.length} fact(s)${draft.complete ? ', story complete' : ''}`,
+    };
+  }
+
+  private async scoreIdeaAndProposeWorkspace(
+    args: Record<string, unknown>,
+    ctx: CoachToolContext,
+  ) {
+    this.ensureStoryMode(ctx);
+    const facts = ctx.ideaDraft?.facts || {};
+    const missing = missingRequiredFacts(facts);
+    if (missing.length > 0) {
+      throw new BadRequestException(
+        `The story is not complete yet. Record the founder's answers first; still missing: ${missing
+          .map((f) => f.key)
+          .join(', ')}.`,
+      );
+    }
+    this.ensureProposalCapacity(ctx);
+    if (ctx.proposals.some((c) => c.type === 'workspace')) {
+      throw new BadRequestException('A workspace card is already included in this reply.');
+    }
+
+    const workspaceName = clip(args.workspaceName, 40);
+    const oneLiner = clip(args.oneLiner, 240);
+    if (workspaceName.length < 2 || oneLiner.length < 10) {
+      throw new BadRequestException('workspaceName and a one-sentence oneLiner are required.');
+    }
+    const tagline = clip(args.tagline, 80);
+    const valueProposition = clip(args.valueProposition, 300) || oneLiner;
+    const category = normalizeCategory(str(args.category));
+    const stage = normalizeStage(str(args.stage));
+
+    const scored = buildScoredIdea(args.scores);
+
+    const hypotheses = normalizeStoryHypotheses(args.hypotheses);
+    if (hypotheses.length === 0) {
+      throw new BadRequestException(
+        'Include at least one testable hypothesis (statement, dimension, impact, uncertainty).',
+      );
+    }
+
+    const title = clip(tagline ? `${workspaceName} — ${tagline}` : workspaceName, 120);
+    const card: ChatMessageCard = {
+      id: newCardId(),
+      type: 'workspace',
+      title: `Create workspace: ${workspaceName}`,
+      body: [
+        oneLiner,
+        `Strongest: ${scored.strongest.short} ${scored.strongest.score}/${scored.strongest.max} · Weakest: ${scored.weakest.short} ${scored.weakest.score}/${scored.weakest.max}`,
+        `Includes ${hypotheses.length} starter hypothes${hypotheses.length === 1 ? 'is' : 'es'}. Scores are self-assessed until you log real evidence.`,
+      ].join('\n'),
+      meta: `CLARITY-X ${scored.totalPercent}% · ${scored.verdict}`,
+      applied: false,
+      payload: {
+        title,
+        workspaceName,
+        oneLiner,
+        valueProposition,
+        category,
+        stage,
+        facts: { ...facts },
+        scorecard: scored.scorecard,
+        reasons: scored.reasons,
+        totalPercent: scored.totalPercent,
+        verdict: scored.verdict,
+        dimensions: scored.dimensions,
+        hypotheses,
+      },
+    };
+
+    ctx.ideaDraft = {
+      ...(ctx.ideaDraft as IdeaDraft),
+      lastScore: { totalPercent: scored.totalPercent, verdict: scored.verdict },
+      updatedAt: new Date(),
+    };
+    ctx.ideaDraftChanged = true;
+
+    return {
+      response: {
+        ...this.addProposal(ctx, card),
+        totalPercent: scored.totalPercent,
+        verdict: scored.verdict,
+        dimensions: scored.dimensions,
+        strongest: scored.strongest,
+        weakest: scored.weakest,
+        reminder:
+          'Tell the founder the score and verdict from these numbers, the strongest and weakest dimension, and that Create Workspace sets it up and opens their dashboard. Scores are self-assessed, not evidence.',
+      },
+      summary: `scored ${scored.totalPercent}% (${scored.verdict})`,
+    };
   }
 
   // ---------------------------------------------------------------------------

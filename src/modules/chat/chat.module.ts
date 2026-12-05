@@ -20,6 +20,7 @@ import { DecisionsModule } from '../decisions/decisions.module';
 import { EvidenceModule } from '../evidence/evidence.module';
 import { ExperimentsModule } from '../experiments/experiments.module';
 import { HypothesesModule } from '../hypotheses/hypotheses.module';
+import { OnboardingModule } from '../onboarding/onboarding.module';
 import { ProjectsModule } from '../projects/projects.module';
 import { CoachAgentService } from './agent/coach-agent.service';
 import { CoachToolsService } from './agent/coach-tools.service';
@@ -34,6 +35,7 @@ import { ChatService } from './chat.service';
     ExperimentsModule,
     EvidenceModule,
     DecisionsModule,
+    OnboardingModule,
     MongooseModule.forFeature([
       { name: ChatThread.name, schema: ChatThreadSchema },
       { name: IdeaProject.name, schema: IdeaProjectSchema },

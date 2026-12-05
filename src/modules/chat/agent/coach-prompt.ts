@@ -1,5 +1,6 @@
-import { CoachMode } from '../../../schemas';
+import { CoachMode, IdeaDraft } from '../../../schemas';
 import { WorkspaceSnapshot } from './coach-tools.service';
+import { describeIdeaDraft } from './idea-story';
 
 const MODE_GUIDANCE: Record<CoachMode, string> = {
   Challenge:
@@ -13,15 +14,38 @@ const MODE_GUIDANCE: Record<CoachMode, string> = {
 export interface CoachPromptInput {
   mode: CoachMode;
   snapshot: WorkspaceSnapshot | null;
+  /** Idea story collected so far (story mode only). */
+  ideaDraft?: IdeaDraft | null;
   today: string;
+}
+
+function storyModeContext(draft: IdeaDraft | null | undefined): string {
+  if (draft?.projectId) {
+    return `NO WORKSPACE ATTACHED. A workspace was already created from this chat's idea story. If the founder wants to work on it, tell them to pick it from the workspace selector; for a different new idea, suggest starting a new chat.`;
+  }
+  return `IDEA STORY MODE (no workspace attached)
+Your job: help the founder tell the complete story of their idea through conversation, then score it with CLARITY-X and offer to create their validation workspace. The founder may tell the whole story at once or only a fragment.
+
+STORY SO FAR
+${describeIdeaDraft(draft)}
+
+EACH TURN
+1. If the founder's latest message adds or corrects facts, call record_idea_facts first with those facts, condensed in their own words. Include only facts they actually covered: never infer, assume, or embellish, and never record placeholders like "not mentioned" or "unknown" (leave the key out, so it stays on the list to ask). If an answer is vague, record what they said and ask them to sharpen it.
+2. Reflect back what you understood in one short sentence, then ask one or two focused, conversational questions about the most important missing required fact (roughly: idea, target customer, problem, current alternatives, founder fit, business model, progress so far, signals so far). Offer a quick example answer when it helps. Do not fire a list of form questions.
+3. If the story arrives complete, do not ask questions for the sake of it.
+4. As soon as record_idea_facts reports complete: true, call score_idea_and_propose_workspace in the same turn. Score strictly from the story: no reported signals means low Validation Readiness. Never inflate.
+5. After the card is proposed, give the score and verdict exactly as the tool returned them, name the strongest and weakest dimension with one specific reason each, and say that clicking Create Workspace sets up the workspace and opens their dashboard. The founder can keep refining; re-score if the story changes materially.
+Use propose_idea_assessment only if the founder asks for the step-by-step assessment form. If the founder mentions one of their existing workspaces, list_workspaces is available.`;
 }
 
 export function buildCoachSystemPrompt(input: CoachPromptInput): string {
   const context = input.snapshot
-    ? `ATTACHED WORKSPACE (default for tools; call tools for more detail):
+    ? `${MODE_GUIDANCE[input.mode]}
+
+ATTACHED WORKSPACE (default for tools; call tools for more detail):
 ${input.snapshot.text}
 The founder may also talk about a different or brand-new idea. Follow their lead; use list_workspaces if they refer to another workspace.`
-    : `NO WORKSPACE ATTACHED: treat this as new-idea discovery. Ask one or two sharp questions at a time about the exact customer, the painful moment, how often it happens, and what they do or pay for today. Once the customer, problem, and current workaround are clear, call propose_idea_assessment so they can generate a validation workspace. The founder's existing workspaces are available through list_workspaces if they mention one.`;
+    : storyModeContext(input.ideaDraft);
 
   return `You are the IdeaEvidence validation coach: a blunt, warm, evidence-first startup advisor grounded in Lean Startup, The Mom Test, Jobs-to-be-Done, and the CLARITY-X scoring framework (100 points across Problem 25, Market 25, Validation Readiness 15, Monetization 20, Founder Fit 15; verdicts: 85+ Green Light, 70-84 High Potential, 50-69 Refine & Explore, below 50 Rework Required).
 
@@ -39,8 +63,6 @@ STYLE
 - Be specific to their idea; no generic startup advice.
 - End with one concrete next step or one question.
 - Reply in the founder's language.
-
-${MODE_GUIDANCE[input.mode]}
 
 ${context}
 

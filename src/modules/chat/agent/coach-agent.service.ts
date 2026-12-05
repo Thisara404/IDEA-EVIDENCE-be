@@ -8,6 +8,7 @@ import {
   CoachMode,
   ExperimentTemplate,
   ExperimentTemplateDocument,
+  IdeaDraft,
 } from '../../../schemas';
 import { buildCoachSystemPrompt } from './coach-prompt';
 import {
@@ -36,6 +37,8 @@ export interface CoachAgentInput {
   history: ChatMessageItem[];
   userText: string;
   attachedProjectId?: string;
+  /** The thread's idea story (used when no workspace is attached). */
+  ideaDraft?: IdeaDraft | null;
 }
 
 export interface CoachAgentOutput {
@@ -46,6 +49,8 @@ export interface CoachAgentOutput {
   steps: number;
   usage: GeminiUsage;
   modelName: string;
+  /** Present only when story tools changed the idea draft this turn. */
+  ideaDraft?: IdeaDraft;
 }
 
 function clip(text: string, max: number): string {
@@ -146,11 +151,15 @@ export class CoachAgentService {
       ].slice(-30),
       proposals: [],
       templates,
+      storyMode: !snapshot,
+      ideaDraft: input.ideaDraft || null,
+      ideaDraftChanged: false,
     };
 
     const systemInstruction = buildCoachSystemPrompt({
       mode: input.mode,
       snapshot,
+      ideaDraft: ctx.ideaDraft,
       today: new Date().toISOString().slice(0, 10),
     });
     const declarations = this.tools.declarations(ctx);
@@ -239,6 +248,7 @@ export class CoachAgentService {
       steps,
       usage,
       modelName: this.gemini.modelName,
+      ...(ctx.ideaDraftChanged && ctx.ideaDraft ? { ideaDraft: ctx.ideaDraft } : {}),
     };
   }
 

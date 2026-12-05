@@ -73,6 +73,20 @@ This file provides essential context, architectural rules, and verification comm
 5. **Linked IDs** (hypotheses and similar) must be validated against the workspace. Return error messages that tell the model what to do next, so it does not keep retrying.
 6. **Global content fed into prompts** (frameworks, templates, survey nodes) is writable only by admins (`AdminGuard`). Keep it that way: it reaches every user's agent.
 
+### Idea story mode (chats with no workspace attached)
+- `storyMode = !snapshot`. Only then are `record_idea_facts` and `score_idea_and_propose_workspace` offered, and the prompt switches to the interview (`storyModeContext` in `coach-prompt.ts`).
+- Story facts and the CLARITY-X rubric live in `idea-story.ts`. The draft is persisted on `ChatThread.ideaDraft` through `ChatService.applyIdeaDraft`.
+- **Facts come only from the founder.**
+  - `mergeIdeaFacts` rejects placeholder values ("not mentioned", "unknown", "implied"); see `isPlaceholderFact`.
+  - Without this, the checklist marks gaps as filled and the coach stops asking about them. This was seen live with Gemini.
+- **Story scores are self-assessed.** `buildScoredIdea` requires all 20 parameters, clamps each to its maximum and sets `verified: false` on every parameter (BR-01/02).
+- **One workspace per chat.** `ChatService.applyWorkspaceCard`:
+  1. claims the card
+  2. claims the thread on `'ideaDraft.projectId': null` with a pre-allocated ObjectId (check `matchedCount`)
+  3. calls `OnboardingService.createWorkspaceFromChatStory`
+  - If step 3 fails, release both claims.
+  - Step 3 rolls back the project if the brief or hypotheses fail.
+
 ---
 
 ## 4. Environment Variables (`backend/.env`)

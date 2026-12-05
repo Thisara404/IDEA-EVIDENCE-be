@@ -2,6 +2,79 @@
 
 All notable changes to the NestJS backend (`/backend`) are documented in this file.
 
+## [0.5.0] - 2026-12-05 — Coach Agent: Idea Story Interview, CLARITY-X Scoring & Workspace Creation
+
+### Added
+- **Idea story mode.** A chat with no workspace attached becomes a guided interview. The founder can tell the whole story at once or only part of it. The coach records what they said and asks about what is still missing.
+  - The story has 8 required facts: idea, target customer, problem, current alternatives, progress so far, business model, founder fit, signals so far.
+  - It has 7 optional facts.
+  - They are defined in `src/modules/chat/agent/idea-story.ts`.
+- `ChatThread.ideaDraft`: stores the facts, checklist, completeness, `lastScore`, and the `projectId` once a workspace exists.
+- Story-mode tools (offered only when no workspace is attached):
+  - `record_idea_facts`: saves only facts the founder stated.
+    - Unknown keys and empty values are ignored.
+    - Placeholder values such as "not mentioned", "unknown" or "(implied)" are rejected, so the coach still asks about them.
+  - `score_idea_and_propose_workspace`: requires a complete story and all 20 CLARITY-X parameters.
+    - Scores are clamped to each parameter's maximum, and every scorecard parameter is `verified: false` (BR-01/02).
+    - Proposes one `workspace` card per turn.
+- **`workspace` card.** Applying it calls `OnboardingService.createWorkspaceFromChatStory()`, which creates:
+  - the project, with the story scorecard and currentStep 2
+  - the brief, with the clarification Q&A built from the story
+  - up to 5 starter hypotheses and the recommendations
+  - It also marks onboarding as complete and attaches the new workspace to the chat.
+  - If the brief or hypotheses fail, the project is rolled back.
+- **One workspace per chat.** The project id is pre-allocated and claimed atomically on `ideaDraft.projectId: null`.
+  - If creation fails, the claim and the card claim are both released.
+  - Once a workspace exists, the story tools refuse further use.
+- Eight tests (41 in total) covering:
+  - recording facts and the story-mode gate
+  - rejecting placeholders
+  - scoring all 20 parameters as unverified
+  - the story prompt
+  - creating the workspace once
+  - refusing a second workspace and releasing claims on failure
+  - persisting the draft
+  - rollback
+
+### Changed
+- The system prompt switches to the story interview when no workspace is attached. Mode guidance (Challenge/Script/Synthesize) applies only when a workspace is attached.
+- `ChatModule` now imports `OnboardingModule`.
+
+---
+
+## [0.4.1] - 2026-12-05 — Security: Google Sign-In Takeover & Cross-User Data Leak
+
+### Security
+- **Google sign-in account takeover (`POST /auth/google`)**:
+  - The endpoint trusted a client-sent `email`, which let anyone sign in to any account. It now accepts only a Google ID token.
+  - The token must have `aud === GOOGLE_CLIENT_ID`, a Google `iss`, an unexpired `exp`, `email_verified`, and a `sub`. Client-sent `email`, `name`, `googleId` and `avatarUrl` are ignored.
+  - If `GOOGLE_CLIENT_ID` is unset, the server returns 503 instead of skipping the audience check.
+- **Guessable passwords on Google accounts**:
+  - Google-created accounts were stored with `bcrypt(googleId)`; the demo flow made that `google_<email>`. These could be used through `POST /auth/login`.
+  - New Google accounts get a random, unusable password. `POST /auth/login` now refuses accounts with `authProvider: google`.
+- **Pre-registered accounts**: the first verified Google sign-in on an existing account replaces its password, so a password set by someone who registered that email first stops working.
+  - A Google sign-in for an email already linked to a different Google account is rejected.
+- **Cross-user data leak**:
+  - `GET /notifications/dropoff-tracker` showed every founder's name and email to any logged-in user.
+  - `POST /notifications/trigger-dropoff-check` let any user send reminder emails to all dropped-off users.
+  - Both now require `AdminGuard`.
+
+### Added
+- `validateGoogleIdTokenClaims()`, a pure function that checks Google token claims.
+- Five tests (33 in total) covering:
+  - claim checks
+  - rejecting email-only and forged logins
+  - failing closed when `GOOGLE_CLIENT_ID` is unset
+  - discarding the password on first Google link and rejecting a mismatched Google id
+  - refusing guessable legacy passwords
+  - admin-only notifications
+
+### Notes
+- Access tokens issued before this fix stay valid until they expire (7 days). Rotate `JWT_SECRET` to end every existing session.
+- Users whose accounts are marked `authProvider: google` must now sign in with Google. That includes local accounts that were linked through the old flow.
+
+---
+
 ## [0.4.0] - 2026-12-05 — Coach Agent: Gemini Tool Calling, Approval Cards & Agent-Facing Fixes
 
 ### Added

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
@@ -19,10 +19,42 @@ import {
   UserDocument,
 } from '../../schemas';
 import { MethodologyService } from '../methodology/methodology.service';
+import { ScorecardStateMap } from '../projects/scorecard-defaults';
 import {
   ADAPTIVE_SURVEY_NODES,
   SurveyQuestionNode,
 } from './onboarding-question-tree.data';
+
+/** A workspace built from an idea story the coach completed in chat. */
+export interface ChatStoryWorkspaceInput {
+  /** Pre-allocated id so the chat thread can claim it before anything is written. */
+  projectId: Types.ObjectId;
+  title: string;
+  shortSummary: string;
+  category: BusinessCategory;
+  stage: DevelopmentStage;
+  /** Self-assessed CLARITY-X scorecard (every parameter unverified). */
+  scorecard: ScorecardStateMap;
+  brief: {
+    rawDescription: string;
+    problemStatement: string;
+    targetAudience: string;
+    valueProposition: string;
+    existingAlternatives: string;
+    revenueHypothesis: string;
+    keyConstraints: string;
+    clarificationQa: { question: string; answer: string }[];
+  };
+  hypotheses: {
+    statement: string;
+    dimension: 'desirability' | 'feasibility' | 'viability';
+    impact: 'low' | 'medium' | 'high';
+    uncertainty: 'low' | 'medium' | 'high';
+    recommendedTestMethod?: string;
+    successCriterion?: string;
+  }[];
+  founderGoal?: string;
+}
 
 export interface SubmitSurveyAnswerDto {
   questionId: string;
@@ -32,6 +64,7 @@ export interface SubmitSurveyAnswerDto {
 
 @Injectable()
 export class OnboardingService {
+  private readonly logger = new Logger(OnboardingService.name);
   private customNodesOverlay: Record<string, SurveyQuestionNode> = {};
 
   constructor(
@@ -428,6 +461,110 @@ export class OnboardingService {
         ? clean.slice(0, 42).trim() + '...'
         : clean || 'New Validation Workspace';
     return { shortName, fullName: `${shortName} — ${subtitle}` };
+  }
+
+  /**
+   * Creates a validation workspace from an idea story completed in the coach chat: project
+   * (with the story's self-assessed scorecard), brief, starter hypotheses, and framework
+   * recommendations. Rolls back the core records if any of them fail, then marks the founder's
+   * onboarding complete so the assessment dock and drop-off reminders stop.
+   */
+  async createWorkspaceFromChatStory(userId: string, input: ChatStoryWorkspaceInput) {
+    const uObjId = new Types.ObjectId(userId);
+    const projectId = input.projectId;
+
+    const project = await this.projectModel.create({
+      _id: projectId,
+      ownerId: uObjId,
+      title: input.title,
+      shortSummary: input.shortSummary,
+      category: input.category,
+      stage: input.stage,
+      status: 'active',
+      currentStep: 2,
+      scorecard: input.scorecard,
+    });
+
+    try {
+      await this.briefModel.create({
+        projectId,
+        ...input.brief,
+        targetMarket: '',
+        clarificationQa: input.brief.clarificationQa.map((qa) => ({
+          ...qa,
+          askedAt: new Date(),
+        })),
+        version: 1,
+      });
+      if (input.hypotheses.length > 0) {
+        await this.hypothesisModel.insertMany(
+          input.hypotheses.map((h) => ({
+            projectId,
+            statement: h.statement,
+            dimension: h.dimension,
+            impact: h.impact,
+            uncertainty: h.uncertainty,
+            riskScore: computeRiskScore(h.impact, h.uncertainty),
+            recommendedTestMethod: h.recommendedTestMethod || '',
+            successCriterion: h.successCriterion || '',
+            status: 'untested',
+            origin: 'ai_suggested',
+          })),
+        );
+      }
+    } catch (err) {
+      await Promise.all([
+        this.projectModel.deleteOne({ _id: projectId }).exec(),
+        this.briefModel.deleteMany({ projectId }).exec(),
+        this.hypothesisModel.deleteMany({ projectId }).exec(),
+      ]).catch(() => undefined);
+      throw err;
+    }
+
+    try {
+      await this.methodologyService.generateProjectRecommendations(projectId.toString(), userId);
+    } catch (err) {
+      this.logger.warn(`Framework recommendations failed for ${projectId}: ${String(err)}`);
+    }
+
+    try {
+      await Promise.all([
+        this.surveyModel
+          .updateOne(
+            { userId: uObjId, status: 'in_progress' },
+            {
+              $set: {
+                status: 'completed',
+                projectId,
+                completionPercentage: 100,
+                isMinimizedToCorner: false,
+                dropOffEmailStatus: 'completed',
+                lastActiveAt: new Date(),
+              },
+            },
+          )
+          .exec(),
+        this.profileModel
+          .findOneAndUpdate(
+            { userId: uObjId },
+            {
+              $set: { onboardingCompleted: true },
+              ...(input.founderGoal ? { $addToSet: { founderGoals: input.founderGoal } } : {}),
+            },
+            { upsert: true },
+          )
+          .exec(),
+        this.userModel
+          .findByIdAndUpdate(uObjId, {
+            $set: { currentProcessStage: 'validation_workspace_active' },
+          })
+          .exec(),
+      ]);
+    } catch (err) {
+      this.logger.warn(`Could not mark onboarding complete for ${userId}: ${String(err)}`);
+    }
+
+    return project;
   }
 
   private async completeSurveyAndBuildWorkspace(
