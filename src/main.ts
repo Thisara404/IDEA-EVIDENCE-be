@@ -10,10 +10,20 @@ async function bootstrap() {
   const configService = app.get(ConfigService);
   const port = configService.get<number>('PORT', 4000);
   const frontendUrl = configService.get<string>('FRONTEND_URL', 'http://localhost:3000');
+  const extraOrigins = configService.get<string>('CORS_ORIGINS', '');
+  const allowedOrigins = Array.from(
+    new Set([
+      ...frontendUrl.split(',').map((origin) => origin.trim()),
+      ...extraOrigins.split(',').map((origin) => origin.trim()),
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ].filter(Boolean)),
+  );
 
+  app.enableShutdownHooks();
   app.setGlobalPrefix('api/v1');
   app.enableCors({
-    origin: [frontendUrl, 'http://localhost:3000', 'http://127.0.0.1:3000'],
+    origin: allowedOrigins,
     credentials: true,
   });
 
@@ -24,8 +34,8 @@ async function bootstrap() {
     }),
   );
 
-  await app.listen(port);
-  logger.log(`Idea Evidence NestJS API running on http://localhost:${port}/api/v1`);
+  await app.listen(port, '0.0.0.0');
+  logger.log(`Idea Evidence NestJS API running on http://0.0.0.0:${port}/api/v1`);
 }
 
 bootstrap();

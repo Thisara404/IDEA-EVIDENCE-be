@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
+import { AppController } from './app.controller';
 import { AdminModule } from './modules/admin/admin.module';
 import { AiModule } from './modules/ai/ai.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -42,5 +43,6 @@ import { ProjectsModule } from './modules/projects/projects.module';
     ChatModule,
     AdminModule,
   ],
+  controllers: [AppController],
 })
 export class AppModule {}
