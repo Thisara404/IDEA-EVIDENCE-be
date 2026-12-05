@@ -1,30 +1,6 @@
 name: idea-evidence-be
 
 services:
-  idea_evidence_db:
-    image: mongo:7.0
-    container_name: idea_evidence_db
-    restart: unless-stopped
-    # Internal-only inside idea_evidence_net so it never collides with host 27017
-    environment:
-      MONGO_INITDB_DATABASE: ${MONGO_DB_NAME:-idea_evidence}
-    volumes:
-      - idea_evidence_mongodb_data:/data/db
-    healthcheck:
-      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping').ok"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-    mem_limit: 512m
-    logging:
-      driver: json-file
-      options:
-        max-size: '10m'
-        max-file: '3'
-    networks:
-      - idea_evidence_net
-
   idea_evidence_be:
     image: ${BE_IMAGE:-ghcr.io/thisara404/idea-evidence-be:latest}
     pull_policy: always
@@ -36,24 +12,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4000
-      MONGODB_URI: ${MONGODB_URI:-mongodb://idea_evidence_db:27017/idea_evidence}
-      JWT_SECRET: ${JWT_SECRET:-replace-with-strong-jwt-secret}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-replace-with-strong-refresh-secret}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3100}
-      CORS_ORIGINS: ${CORS_ORIGINS:-}
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-      RESEND_API_KEY: ${RESEND_API_KEY:-}
-      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
-      EMAIL_FROM: ${EMAIL_FROM:-coach@ideaevidence.io}
-      DROP_OFF_THRESHOLD_MINUTES: ${DROP_OFF_THRESHOLD_MINUTES:-15}
-      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
     ports:
       - '127.0.0.1:${BE_PORT:-4100}:4000'
-    depends_on:
-      idea_evidence_db:
-        condition: service_healthy
     healthcheck:
       test:
         [
@@ -74,10 +34,6 @@ services:
         max-file: '3'
     networks:
       - idea_evidence_net
-
-volumes:
-  idea_evidence_mongodb_data:
-    name: idea_evidence_mongodb_data
 
 networks:
   idea_evidence_net:
