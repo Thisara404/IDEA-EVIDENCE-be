@@ -154,7 +154,7 @@ export const SCORE_BENCHMARKS = {
   },
 } as const;
 
-/** CLARITY-X final scoring grid (mirrors getVerdict in the frontend score-utils). */
+/** IdeaEvidence Framework final scoring grid (mirrors getVerdict in the frontend score-utils). */
 export function getClarityVerdict(totalPercent: number): string {
   const s = Math.max(0, Math.min(100, Math.round(totalPercent || 0)));
   if (s >= 85) return 'Green Light';

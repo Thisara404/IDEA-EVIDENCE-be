@@ -1429,7 +1429,7 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
     });
   });
 
-  describe('Idea story in chat: guided interview, CLARITY-X scoring & workspace creation', () => {
+  describe('Idea story in chat: guided interview, IdeaEvidence Framework scoring & workspace creation', () => {
     const fullStory = {
       idea: 'An app that predicts when small dental clinics will run out of consumables.',
       targetCustomer: 'Practice managers at 1-3 chair dental clinics in Colombo',
@@ -1599,7 +1599,7 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       // 19 params at 3 + pain at 6 = 63
       expect(res.response.totalPercent).toBe(63);
       expect(res.response.verdict).toBe('Refine & Explore');
-      expect(card.meta).toBe('CLARITY-X 63% · Refine & Explore');
+      expect(card.meta).toBe('IdeaEvidence Framework 63% · Refine & Explore');
       expect(card.payload?.title).toBe('DentFlow — Clinic Inventory Tracker');
       expect(ctx.ideaDraft?.lastScore).toEqual({ totalPercent: 63, verdict: 'Refine & Explore' });
 

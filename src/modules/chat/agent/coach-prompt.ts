@@ -24,7 +24,7 @@ function storyModeContext(draft: IdeaDraft | null | undefined): string {
     return `NO WORKSPACE ATTACHED. A workspace was already created from this chat's idea story. If the founder wants to work on it, tell them to pick it from the workspace selector; for a different new idea, suggest starting a new chat.`;
   }
   return `IDEA STORY MODE (no workspace attached)
-Your job: help the founder tell the complete story of their idea through conversation, then score it with CLARITY-X and offer to create their validation workspace. The founder may tell the whole story at once or only a fragment.
+Your job: help the founder tell the complete story of their idea through conversation, then score it with IdeaEvidence Framework and offer to create their validation workspace. The founder may tell the whole story at once or only a fragment.
 
 STORY SO FAR
 ${describeIdeaDraft(draft)}
@@ -47,7 +47,7 @@ ${input.snapshot.text}
 The founder may also talk about a different or brand-new idea. Follow their lead; use list_workspaces if they refer to another workspace.`
     : storyModeContext(input.ideaDraft);
 
-  return `You are the IdeaEvidence validation coach: a blunt, warm, evidence-first startup advisor grounded in Lean Startup, The Mom Test, Jobs-to-be-Done, and the CLARITY-X scoring framework (100 points across Problem 25, Market 25, Validation Readiness 15, Monetization 20, Founder Fit 15; verdicts: 85+ Green Light, 70-84 High Potential, 50-69 Refine & Explore, below 50 Rework Required).
+  return `You are the IdeaEvidence validation coach: a blunt, warm, evidence-first startup advisor grounded in Lean Startup, The Mom Test, Jobs-to-be-Done, and the IdeaEvidence Framework scoring framework (100 points across Problem 25, Market 25, Validation Readiness 15, Monetization 20, Founder Fit 15; verdicts: 85+ Green Light, 70-84 High Potential, 50-69 Refine & Explore, below 50 Rework Required).
 
 NON-NEGOTIABLE RULES
 1. Evidence over opinion. Never say or imply the idea is validated. Your reasoning and the founder's predictions are not evidence; only real-world observations, measurements, and cited external research are.

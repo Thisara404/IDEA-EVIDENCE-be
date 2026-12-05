@@ -33,7 +33,7 @@ export interface ChatStoryWorkspaceInput {
   shortSummary: string;
   category: BusinessCategory;
   stage: DevelopmentStage;
-  /** Self-assessed CLARITY-X scorecard (every parameter unverified). */
+  /** Self-assessed IdeaEvidence Framework scorecard (every parameter unverified). */
   scorecard: ScorecardStateMap;
   brief: {
     rawDescription: string;

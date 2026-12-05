@@ -14,7 +14,7 @@ import {
 
 /**
  * The facts the coach collects to complete a founder's idea story in chat. Required facts
- * mirror what the Idea Assessment gathers; optional ones sharpen the CLARITY-X score.
+ * mirror what the Idea Assessment gathers; optional ones sharpen the IdeaEvidence Framework score.
  */
 export interface IdeaFactDefinition {
   key: string;
@@ -121,7 +121,7 @@ export function describeIdeaDraft(draft: IdeaDraft | undefined | null): string {
   return `${lines.join('\n')}\nRequired still missing: ${missing.length ? missing.join(', ') : 'none (story complete)'}`;
 }
 
-/** CLARITY-X rubric (one line per parameter) used to guide and validate scoring. */
+/** IdeaEvidence Framework rubric (one line per parameter) used to guide and validate scoring. */
 export const CLARITY_PARAM_GUIDE: Record<string, string> = {
   pain: 'How strong is the emotional or functional pain?',
   freq: 'How often does the customer hit the problem?',
@@ -185,7 +185,7 @@ export function buildScoredIdea(rawScores: unknown): ScoredIdea {
   const missing = CLARITY_PARAM_IDS.filter((id) => !byId.has(id));
   if (missing.length > 0) {
     throw new BadRequestException(
-      `Score all 20 CLARITY-X parameters. Missing: ${missing.join(', ')}.`,
+      `Score all 20 IdeaEvidence Framework parameters. Missing: ${missing.join(', ')}.`,
     );
   }
 

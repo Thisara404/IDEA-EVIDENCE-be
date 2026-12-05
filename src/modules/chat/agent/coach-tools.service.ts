@@ -206,13 +206,13 @@ export class CoachToolsService {
       {
         name: 'list_workspaces',
         description:
-          "List the founder's active validation workspaces with their CLARITY-X score and evidence counts. Use when no workspace is attached or the founder refers to another idea.",
+          "List the founder's active validation workspaces with their IdeaEvidence Framework score and evidence counts. Use when no workspace is attached or the founder refers to another idea.",
         parameters: { type: 'object', properties: {} },
       },
       {
         name: 'get_workspace_overview',
         description:
-          'Get a workspace overview: idea brief, CLARITY-X score, hypothesis/experiment/evidence progress, the next recommended step, the system decision recommendation, and the latest founder decision.',
+          'Get a workspace overview: idea brief, IdeaEvidence Framework score, hypothesis/experiment/evidence progress, the next recommended step, the system decision recommendation, and the latest founder decision.',
         parameters: {
           type: 'object',
           properties: { projectId: projectIdParam },
@@ -261,7 +261,7 @@ export class CoachToolsService {
       {
         name: 'get_scorecard',
         description:
-          'Get the CLARITY-X scorecard: 5 dimensions, 20 parameters with score/max and verified flag, total and verified percent, verdict, weakest dimension and highest-upside parameter.',
+          'Get the IdeaEvidence Framework scorecard: 5 dimensions, 20 parameters with score/max and verified flag, total and verified percent, verdict, weakest dimension and highest-upside parameter.',
         parameters: {
           type: 'object',
           properties: { projectId: projectIdParam },
@@ -445,7 +445,7 @@ export class CoachToolsService {
       },
       {
         name: 'score_idea_and_propose_workspace',
-        description: `Score the completed idea story on all 20 CLARITY-X parameters and propose a "Create Workspace" card. Only call it when record_idea_facts reports complete: true. Score strictly from what the founder told you: unknown or vague = low; landing, waitlist, other_sig and signals are 0-1 unless the founder reported real signals. Each reason (max 140 chars) must point to what the founder said or what is missing. Rubric:
+        description: `Score the completed idea story on all 20 IdeaEvidence Framework parameters and propose a "Create Workspace" card. Only call it when record_idea_facts reports complete: true. Score strictly from what the founder told you: unknown or vague = low; landing, waitlist, other_sig and signals are 0-1 unless the founder reported real signals. Each reason (max 140 chars) must point to what the founder said or what is missing. Rubric:
 ${clarityRubricText()}`,
         parameters: {
           type: 'object',
@@ -464,7 +464,7 @@ ${clarityRubricText()}`,
             stage: { type: 'string', enum: STORY_STAGES },
             scores: {
               type: 'array',
-              description: 'Exactly one entry per CLARITY-X parameter (20 entries).',
+              description: 'Exactly one entry per IdeaEvidence Framework parameter (20 entries).',
               items: {
                 type: 'object',
                 properties: {
@@ -833,7 +833,7 @@ ${clarityRubricText()}`,
         })),
         weakestDimension: computed.weakestDim?.key,
         highestUpside: computed.bestBooster,
-        note: 'Scores are the founder\'s CLARITY-X self-assessment and start from template defaults. A "verified" flag is set by the founder or by logging verified evidence; only evidence records count as proof.',
+        note: 'Scores are the founder\'s IdeaEvidence Framework self-assessment and start from template defaults. A "verified" flag is set by the founder or by logging verified evidence; only evidence records count as proof.',
       },
       summary: `scorecard ${computed.totalPercent}% (${computed.verifiedPercent}% verified)`,
     };
@@ -1174,7 +1174,7 @@ ${clarityRubricText()}`,
         `Strongest: ${scored.strongest.short} ${scored.strongest.score}/${scored.strongest.max} · Weakest: ${scored.weakest.short} ${scored.weakest.score}/${scored.weakest.max}`,
         `Includes ${hypotheses.length} starter hypothes${hypotheses.length === 1 ? 'is' : 'es'}. Scores are self-assessed until you log real evidence.`,
       ].join('\n'),
-      meta: `CLARITY-X ${scored.totalPercent}% · ${scored.verdict}`,
+      meta: `IdeaEvidence Framework ${scored.totalPercent}% · ${scored.verdict}`,
       applied: false,
       payload: {
         title,
@@ -1238,7 +1238,7 @@ ${clarityRubricText()}`,
       const scorecard = computeProjectScorecard(project.scorecard);
       const lines = [
         `Workspace: "${project.title}" (projectId: ${String(project._id)}; ${project.category}, stage ${project.stage})`,
-        `CLARITY-X score: ${scorecard.totalPercent}% (${getClarityVerdict(scorecard.totalPercent)}), ${scorecard.verifiedPercent}% marked verified; ${verifiedCount} verified evidence record(s).`,
+        `IdeaEvidence Framework score: ${scorecard.totalPercent}% (${getClarityVerdict(scorecard.totalPercent)}), ${scorecard.verifiedPercent}% marked verified; ${verifiedCount} verified evidence record(s).`,
         `Problem: ${clip(brief.problemStatement, 240) || 'not defined yet'}`,
         `Target audience: ${clip(brief.targetAudience, 200) || 'not defined yet'}`,
         `Value proposition: ${clip(brief.valueProposition, 200) || 'not defined yet'}`,
