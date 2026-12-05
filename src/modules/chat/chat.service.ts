@@ -136,6 +136,9 @@ export class ChatService {
 
   async createThread(userId: string, dto: CreateThreadDto) {
     const cleanPrompt = this.cleanMessageText(dto.initialPrompt);
+    if (cleanPrompt) {
+      this.assertMeaningfulText(cleanPrompt);
+    }
     const mode = this.resolveMode(dto.mode, 'Challenge');
     const mentionId = await this.resolveOwnedProjectId(dto.mentionProjectId, userId);
 
@@ -198,6 +201,7 @@ export class ChatService {
     if (!cleanText) {
       throw new BadRequestException('Message text is required');
     }
+    this.assertMeaningfulText(cleanText);
 
     const thread = await this.getThread(threadId, userId);
     const activeMode = this.resolveMode(dto.mode, thread.mode || 'Challenge');
@@ -838,6 +842,21 @@ export class ChatService {
 
   private cleanMessageText(text: string | undefined): string {
     return (text || '').trim().slice(0, MAX_MESSAGE_CHARS);
+  }
+
+  private assertMeaningfulText(text: string): void {
+    const stripped = text.replace(/\s+/g, '');
+    if (!/[\p{L}\p{N}]/u.test(stripped)) {
+      throw new BadRequestException(
+        'Please enter a meaningful message or idea (avoid symbol-only text).',
+      );
+    }
+    const alnumCount = (stripped.match(/[\p{L}\p{N}]/gu) || []).length;
+    if (stripped.length >= 6 && alnumCount / stripped.length < 0.3) {
+      throw new BadRequestException(
+        'Your message looks like random symbols. Write a short phrase or question.',
+      );
+    }
   }
 
   private deriveTitle(text: string): string {

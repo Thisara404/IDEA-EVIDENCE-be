@@ -2,8 +2,10 @@ import {
   Body,
   Controller,
   Get,
+  Param,
   Patch,
   Post,
+  Put,
   UseGuards,
 } from '@nestjs/common';
 import { AdminGuard } from '../../common/admin.guard';
@@ -64,6 +66,27 @@ export class OnboardingController {
   @Post('import-questions')
   importQuestions(@Body() body: { nodes: SurveyQuestionNode[] }) {
     return this.onboardingService.importCustomQuestionTree(body.nodes);
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('question-tree')
+  getQuestionTreeForAdmin() {
+    return this.onboardingService.getQuestionTreeForAdmin();
+  }
+
+  @UseGuards(AdminGuard)
+  @Put('question-tree/:nodeId')
+  updateQuestionNode(
+    @Param('nodeId') nodeId: string,
+    @Body() patch: Partial<SurveyQuestionNode>,
+  ) {
+    return this.onboardingService.updateQuestionNode(nodeId, patch);
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('question-tree/:nodeId/reset')
+  resetQuestionNode(@Param('nodeId') nodeId: string) {
+    return this.onboardingService.resetQuestionNode(nodeId);
   }
 
   @Post('reset')

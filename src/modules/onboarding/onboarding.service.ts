@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
@@ -15,6 +15,8 @@ import {
   IdeaProjectDocument,
   OnboardingSurvey,
   OnboardingSurveyDocument,
+  SurveyNodeOverride,
+  SurveyNodeOverrideDocument,
   User,
   UserDocument,
 } from '../../schemas';
@@ -81,7 +83,24 @@ export class OnboardingService {
     @InjectModel(Hypothesis.name)
     private readonly hypothesisModel: Model<HypothesisDocument>,
     private readonly methodologyService: MethodologyService,
+    @Optional()
+    @InjectModel(SurveyNodeOverride.name)
+    private readonly overrideModel?: Model<SurveyNodeOverrideDocument>,
   ) {}
+
+  async onModuleInit() {
+    if (!this.overrideModel) return;
+    try {
+      const saved = await this.overrideModel.find().lean().exec();
+      for (const doc of saved) {
+        if (doc?.nodeId && doc?.node && typeof doc.node === 'object') {
+          this.customNodesOverlay[doc.nodeId] = doc.node as SurveyQuestionNode;
+        }
+      }
+    } catch {
+      // ignore startup read failure in isolated test contexts
+    }
+  }
 
   private getNode(nodeId: string): SurveyQuestionNode | null {
     return (
@@ -335,6 +354,15 @@ export class OnboardingService {
     for (const node of nodes) {
       if (node.id && node.prompt) {
         this.customNodesOverlay[node.id] = node;
+        if (this.overrideModel) {
+          await this.overrideModel
+            .findOneAndUpdate(
+              { nodeId: node.id },
+              { $set: { nodeId: node.id, node } },
+              { upsert: true, new: true },
+            )
+            .exec();
+        }
       }
     }
     return {
@@ -343,6 +371,135 @@ export class OnboardingService {
         ...ADAPTIVE_SURVEY_NODES,
         ...this.customNodesOverlay,
       }),
+    };
+  }
+
+  async getQuestionTreeForAdmin() {
+    if (this.overrideModel) {
+      const saved = await this.overrideModel.find().lean().exec();
+      for (const doc of saved) {
+        if (doc?.nodeId && doc?.node) {
+          this.customNodesOverlay[doc.nodeId] = doc.node as SurveyQuestionNode;
+        }
+      }
+    }
+
+    const merged: Record<string, SurveyQuestionNode> = {
+      ...ADAPTIVE_SURVEY_NODES,
+      ...this.customNodesOverlay,
+    };
+
+    const incomingMap = new Map<string, Set<string>>();
+    for (const n of Object.values(merged)) {
+      const targets = [
+        n.defaultNextNodeId,
+        ...(n.options || []).map((o) => o.nextNodeId),
+      ].filter(Boolean);
+      for (const t of targets) {
+        if (!incomingMap.has(t)) incomingMap.set(t, new Set());
+        incomingMap.get(t)!.add(n.id);
+      }
+    }
+
+    return {
+      entryNodeId: 'founder_starting_point',
+      nodes: Object.values(merged).map((node) => ({
+        ...node,
+        isCustomized: Boolean(this.customNodesOverlay[node.id]),
+        incomingFrom: Array.from(incomingMap.get(node.id) || []),
+      })),
+    };
+  }
+
+  async updateQuestionNode(nodeId: string, patch: Partial<SurveyQuestionNode>) {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      throw new BadRequestException(`Question node "${nodeId}" not found`);
+    }
+
+    const prompt =
+      typeof patch.prompt === 'string' ? patch.prompt.trim() : existing.prompt;
+    if (!prompt || prompt.length < 4) {
+      throw new BadRequestException('Question prompt must be at least 4 characters');
+    }
+
+    const nextOptions = Array.isArray(patch.options)
+      ? patch.options.map((opt, idx) => {
+          const title = String(opt.title || '').trim();
+          if (!title) {
+            throw new BadRequestException(
+              `Option #${idx + 1} title cannot be empty`,
+            );
+          }
+          return {
+            id: String(opt.id || `opt_${idx + 1}`).trim(),
+            number: Number(opt.number) || idx + 1,
+            title,
+            subtitle: opt.subtitle ? String(opt.subtitle).trim() : '',
+            tag: opt.tag ? String(opt.tag).trim() : undefined,
+            nextNodeId: String(
+              opt.nextNodeId || existing.defaultNextNodeId,
+            ).trim(),
+            mapsToCategory: opt.mapsToCategory,
+            mapsToStage: opt.mapsToStage,
+          };
+        })
+      : existing.options;
+
+    const updated: SurveyQuestionNode = {
+      ...existing,
+      prompt,
+      subtext:
+        typeof patch.subtext === 'string'
+          ? patch.subtext.trim()
+          : existing.subtext,
+      allowCustomInput:
+        typeof patch.allowCustomInput === 'boolean'
+          ? patch.allowCustomInput
+          : existing.allowCustomInput,
+      customInputPlaceholder:
+        typeof patch.customInputPlaceholder === 'string'
+          ? patch.customInputPlaceholder.trim()
+          : existing.customInputPlaceholder,
+      defaultNextNodeId:
+        typeof patch.defaultNextNodeId === 'string' &&
+        patch.defaultNextNodeId.trim()
+          ? patch.defaultNextNodeId.trim()
+          : existing.defaultNextNodeId,
+      options: nextOptions,
+    };
+
+    this.customNodesOverlay[nodeId] = updated;
+    if (this.overrideModel) {
+      await this.overrideModel
+        .findOneAndUpdate(
+          { nodeId },
+          { $set: { nodeId, node: updated } },
+          { upsert: true, new: true },
+        )
+        .exec();
+    }
+
+    return {
+      ...updated,
+      isCustomized: true,
+    };
+  }
+
+  async resetQuestionNode(nodeId: string) {
+    const builtIn = ADAPTIVE_SURVEY_NODES[nodeId];
+    if (!builtIn) {
+      throw new BadRequestException(
+        `No built-in default found for question "${nodeId}"`,
+      );
+    }
+    delete this.customNodesOverlay[nodeId];
+    if (this.overrideModel) {
+      await this.overrideModel.deleteOne({ nodeId }).exec();
+    }
+    return {
+      ...builtIn,
+      isCustomized: false,
     };
   }
 

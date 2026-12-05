@@ -127,12 +127,13 @@ export class AuthService {
     let user =
       (await this.userModel.findOne({ googleId }).exec()) ||
       (await this.userModel.findOne({ email }).exec());
+    const isConfiguredAdmin = this.isConfiguredAdminEmail(email);
     if (!user) {
       user = await this.userModel.create({
         email,
         name,
         passwordHash: await this.unusablePasswordHash(),
-        role: 'founder',
+        role: isConfiguredAdmin ? 'admin' : 'founder',
         authProvider: 'google',
         googleId,
         avatarUrl: picture,
@@ -152,6 +153,9 @@ export class AuthService {
         user.googleId = googleId;
       }
       user.authProvider = 'google';
+      if (isConfiguredAdmin && user.role !== 'admin') {
+        user.role = 'admin';
+      }
       if (picture) user.avatarUrl = picture;
       await user.save();
     }
@@ -180,6 +184,16 @@ export class AuthService {
       throw new BadRequestException('Email, name, and password are required');
     }
     const normalizedEmail = dto.email.toLowerCase().trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalizedEmail)) {
+      throw new BadRequestException('Please enter a valid email address');
+    }
+    const cleanName = dto.name.trim();
+    if (cleanName.length < 2 || !/[\p{L}]/u.test(cleanName)) {
+      throw new BadRequestException('Full name must be at least 2 readable characters');
+    }
+    if (dto.password.length < 6) {
+      throw new BadRequestException('Password must be at least 6 characters long');
+    }
     const existing = await this.userModel.findOne({ email: normalizedEmail }).exec();
     if (existing) {
       throw new ConflictException('An account with this email already exists');
@@ -188,9 +202,9 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.password, 10);
     const user = await this.userModel.create({
       email: normalizedEmail,
-      name: dto.name.trim(),
+      name: cleanName,
       passwordHash,
-      role: 'founder',
+      role: this.isConfiguredAdminEmail(normalizedEmail) ? 'admin' : 'founder',
       authProvider: 'local',
       currentProcessStage: 'onboarding_survey',
     });
@@ -231,6 +245,11 @@ export class AuthService {
     const passwordMatches = await bcrypt.compare(dto.password, user.passwordHash);
     if (!passwordMatches) {
       throw new UnauthorizedException('Invalid email or password');
+    }
+
+    if (this.isConfiguredAdminEmail(normalizedEmail) && user.role !== 'admin') {
+      user.role = 'admin';
+      await user.save();
     }
 
     let profile = await this.profileModel.findOne({ userId: user._id }).exec();
@@ -408,6 +427,18 @@ export class AuthService {
       throw new UnauthorizedException('Could not verify Google ID token');
     }
     return validateGoogleIdTokenClaims(payload, clientId);
+  }
+
+  /** Comma-separated `ADMIN_EMAILS` env var lets designated emails receive admin role automatically on login/register. */
+  private isConfiguredAdminEmail(email: string): boolean {
+    const raw = this.configService.get<string>('ADMIN_EMAILS', '') || '';
+    if (!raw.trim()) return false;
+    const target = email.toLowerCase().trim();
+    return raw
+      .split(',')
+      .map((s) => s.toLowerCase().trim())
+      .filter(Boolean)
+      .includes(target);
   }
 
   /** A bcrypt hash of 256 random bits: valid shape, but no one can know the password. */
