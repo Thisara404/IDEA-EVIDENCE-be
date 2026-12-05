@@ -1,0 +1,151 @@
+name: Backend CI & Deploy
+
+on:
+  push:
+    branches:
+      - main
+      - development
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: backend-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build NestJS
+        run: npm run build
+
+      - name: Run Jest tests
+        run: npm test
+
+  build-and-push:
+    name: Build & Push GHCR Image
+    needs: ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare image metadata
+        id: meta
+        run: |
+          IMAGE_REPO=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SHA_TAG="sha-$(echo "${{ github.sha }}" | cut -c1-7)"
+          echo "image_repo=$IMAGE_REPO" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=$SHA_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_repo }}:latest
+            ${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.sha_tag }}
+          labels: |
+            app=idea-evidence-be
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy Backend to VM
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Copy docker-compose.prod.yml to VM
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || 22 }}
+          source: docker-compose.prod.yml
+          target: ${{ vars.VM_DEPLOY_DIR || '/opt/idea-evidence' }}/backend
+
+      - name: Pull image and restart container on VM
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE: ${{ needs.build-and-push.outputs.image_repo }}:${{ needs.build-and-push.outputs.sha_tag }}
+          DEPLOY_DIR: ${{ vars.VM_DEPLOY_DIR || '/opt/idea-evidence' }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || 22 }}
+          envs: IMAGE,DEPLOY_DIR,GHCR_USER,GHCR_TOKEN
+          script: |
+            set -euo pipefail
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+            cd "$DEPLOY_DIR/backend"
+            if [ ! -f .env ]; then
+              echo "ERROR: Missing $DEPLOY_DIR/backend/.env on VM"
+              exit 1
+            fi
+
+            BE_PORT=$(grep -E '^BE_PORT=' .env | tail -n1 | cut -d= -f2- | tr -d '"\r ' || true)
+            BE_PORT="${BE_PORT:-4100}"
+
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+            BE_IMAGE="$IMAGE" docker compose -f docker-compose.prod.yml pull idea_evidence_be
+            BE_IMAGE="$IMAGE" docker compose -f docker-compose.prod.yml up -d --no-build --remove-orphans
+
+            echo "Waiting for backend healthcheck on 127.0.0.1:${BE_PORT}/api/v1/health..."
+            for i in $(seq 1 15); do
+              if curl -fsS "http://127.0.0.1:${BE_PORT}/api/v1/health" >/dev/null 2>&1 || wget -qO- "http://127.0.0.1:${BE_PORT}/api/v1/health" >/dev/null 2>&1; then
+                echo "Backend healthy ($IMAGE)"
+                docker image prune -f --filter "dangling=true" --filter "label=app=idea-evidence-be" || true
+                exit 0
+              fi
+              sleep 3
+            done
+
+            echo "ERROR: Backend healthcheck failed after 45s"
+            docker logs --tail 50 idea_evidence_be || true
+            exit 1
