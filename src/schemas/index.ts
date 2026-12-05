@@ -14,5 +14,6 @@ export * from './ai-interaction.schema';
 export * from './audit-event.schema';
 export * from './onboarding-survey.schema';
 export * from './survey-node-override.schema';
+export * from './survey-tree-version.schema';
 export * from './email-notification-log.schema';
 export * from './chat-thread.schema';

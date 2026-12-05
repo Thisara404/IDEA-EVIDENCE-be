@@ -64,8 +64,22 @@ export class OnboardingController {
 
   @UseGuards(AdminGuard)
   @Post('import-questions')
-  importQuestions(@Body() body: { nodes: SurveyQuestionNode[] }) {
-    return this.onboardingService.importCustomQuestionTree(body.nodes);
+  importQuestions(
+    @Body()
+    body: {
+      nodes: SurveyQuestionNode[];
+      mode?: 'merge' | 'replace';
+      entryNodeId?: string;
+      summary?: string;
+    },
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.onboardingService.importCustomQuestionTree(body.nodes, {
+      mode: body.mode,
+      entryNodeId: body.entryNodeId,
+      summary: body.summary,
+      actor: { email: user?.email, name: user?.name },
+    });
   }
 
   @UseGuards(AdminGuard)
@@ -75,18 +89,78 @@ export class OnboardingController {
   }
 
   @UseGuards(AdminGuard)
+  @Get('question-tree/export')
+  exportQuestionTree() {
+    return this.onboardingService.exportQuestionTree();
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('question-tree/import')
+  importQuestionTree(
+    @Body()
+    body: {
+      nodes: SurveyQuestionNode[];
+      mode?: 'merge' | 'replace';
+      entryNodeId?: string;
+      summary?: string;
+    },
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.onboardingService.importCustomQuestionTree(body.nodes, {
+      mode: body.mode,
+      entryNodeId: body.entryNodeId,
+      summary: body.summary,
+      actor: { email: user?.email, name: user?.name },
+    });
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('question-tree/versions')
+  listQuestionTreeVersions() {
+    return this.onboardingService.listQuestionTreeVersions();
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('question-tree/versions/:versionNumber')
+  getQuestionTreeVersion(@Param('versionNumber') versionNumber: string) {
+    return this.onboardingService.getQuestionTreeVersion(Number(versionNumber));
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('question-tree/versions/:versionNumber/restore')
+  restoreQuestionTreeVersion(
+    @Param('versionNumber') versionNumber: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.onboardingService.restoreQuestionTreeVersion(
+      Number(versionNumber),
+      { email: user?.email, name: user?.name },
+    );
+  }
+
+  @UseGuards(AdminGuard)
   @Put('question-tree/:nodeId')
   updateQuestionNode(
     @Param('nodeId') nodeId: string,
-    @Body() patch: Partial<SurveyQuestionNode>,
+    @Body() patch: Partial<SurveyQuestionNode> & { changeNote?: string },
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.onboardingService.updateQuestionNode(nodeId, patch);
+    return this.onboardingService.updateQuestionNode(nodeId, patch, {
+      email: user?.email,
+      name: user?.name,
+    });
   }
 
   @UseGuards(AdminGuard)
   @Post('question-tree/:nodeId/reset')
-  resetQuestionNode(@Param('nodeId') nodeId: string) {
-    return this.onboardingService.resetQuestionNode(nodeId);
+  resetQuestionNode(
+    @Param('nodeId') nodeId: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.onboardingService.resetQuestionNode(nodeId, {
+      email: user?.email,
+      name: user?.name,
+    });
   }
 
   @Post('reset')

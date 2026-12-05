@@ -9,6 +9,13 @@ export interface SurveyOptionNode {
   mapsToStage?: string;
 }
 
+export interface SurveyScenarioNode {
+  id: string;
+  title: string;
+  subtitle?: string;
+  nextNodeId?: string;
+}
+
 export interface SurveyQuestionNode {
   id: string;
   type: 'question' | 'milestone';
@@ -17,13 +24,15 @@ export interface SurveyQuestionNode {
     | 'idea_branch'
     | 'traction_branch'
     | 'viability_branch'
-    | 'completion';
+    | 'completion'
+    | string;
   prompt: string;
   subtext?: string;
   milestoneBullets?: Array<{ title: string; subtitle: string }>;
   allowCustomInput?: boolean;
   customInputPlaceholder?: string;
   options: SurveyOptionNode[];
+  customScenarios?: SurveyScenarioNode[];
   defaultNextNodeId: string;
 }
 

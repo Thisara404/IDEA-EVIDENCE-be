@@ -13,6 +13,8 @@ import {
   OnboardingSurveySchema,
   SurveyNodeOverride,
   SurveyNodeOverrideSchema,
+  SurveyTreeVersion,
+  SurveyTreeVersionSchema,
   User,
   UserSchema,
 } from '../../schemas';
@@ -26,6 +28,7 @@ import { OnboardingService } from './onboarding.service';
     MongooseModule.forFeature([
       { name: OnboardingSurvey.name, schema: OnboardingSurveySchema },
       { name: SurveyNodeOverride.name, schema: SurveyNodeOverrideSchema },
+      { name: SurveyTreeVersion.name, schema: SurveyTreeVersionSchema },
       { name: User.name, schema: UserSchema },
       { name: FounderProfile.name, schema: FounderProfileSchema },
       { name: IdeaProject.name, schema: IdeaProjectSchema },

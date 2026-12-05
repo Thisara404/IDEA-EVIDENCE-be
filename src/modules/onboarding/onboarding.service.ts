@@ -17,6 +17,9 @@ import {
   OnboardingSurveyDocument,
   SurveyNodeOverride,
   SurveyNodeOverrideDocument,
+  SurveyTreeChangeType,
+  SurveyTreeVersion,
+  SurveyTreeVersionDocument,
   User,
   UserDocument,
 } from '../../schemas';
@@ -65,9 +68,11 @@ export interface SubmitSurveyAnswerDto {
 }
 
 @Injectable()
-export class OnboardingService {
+export class OnboardingService implements OnModuleInit {
   private readonly logger = new Logger(OnboardingService.name);
   private customNodesOverlay: Record<string, SurveyQuestionNode> = {};
+  private activeTreeMap: Record<string, SurveyQuestionNode> | null = null;
+  private activeEntryNodeId = 'founder_starting_point';
 
   constructor(
     @InjectModel(OnboardingSurvey.name)
@@ -86,38 +91,85 @@ export class OnboardingService {
     @Optional()
     @InjectModel(SurveyNodeOverride.name)
     private readonly overrideModel?: Model<SurveyNodeOverrideDocument>,
+    @Optional()
+    @InjectModel(SurveyTreeVersion.name)
+    private readonly versionModel?: Model<SurveyTreeVersionDocument>,
   ) {}
 
   async onModuleInit() {
-    if (!this.overrideModel) return;
-    try {
-      const saved = await this.overrideModel.find().lean().exec();
-      for (const doc of saved) {
-        if (doc?.nodeId && doc?.node && typeof doc.node === 'object') {
-          this.customNodesOverlay[doc.nodeId] = doc.node as SurveyQuestionNode;
+    if (this.versionModel) {
+      try {
+        const activeDoc = await this.versionModel
+          .findOne({ isActive: true })
+          .sort({ versionNumber: -1 })
+          .lean()
+          .exec();
+        const latestDoc =
+          activeDoc ||
+          (await this.versionModel
+            .findOne()
+            .sort({ versionNumber: -1 })
+            .lean()
+            .exec());
+
+        if (latestDoc && Array.isArray(latestDoc.nodes) && latestDoc.nodes.length > 0) {
+          const map: Record<string, SurveyQuestionNode> = {};
+          for (const n of latestDoc.nodes) {
+            if (n?.id && n?.prompt) {
+              map[String(n.id)] = n as SurveyQuestionNode;
+            }
+          }
+          if (Object.keys(map).length > 0) {
+            this.activeTreeMap = map;
+            this.activeEntryNodeId = latestDoc.entryNodeId || 'founder_starting_point';
+            return;
+          }
         }
+      } catch {
+        // ignore startup read failure in isolated test contexts
       }
-    } catch {
-      // ignore startup read failure in isolated test contexts
+    }
+
+    if (this.overrideModel) {
+      try {
+        const saved = await this.overrideModel.find().lean().exec();
+        for (const doc of saved) {
+          if (doc?.nodeId && doc?.node && typeof doc.node === 'object') {
+            this.customNodesOverlay[doc.nodeId] = doc.node as SurveyQuestionNode;
+          }
+        }
+      } catch {
+        // ignore startup read failure in isolated test contexts
+      }
     }
   }
 
+  private getActiveTreeMap(): Record<string, SurveyQuestionNode> {
+    if (this.activeTreeMap) {
+      return { ...this.activeTreeMap };
+    }
+    return {
+      ...ADAPTIVE_SURVEY_NODES,
+      ...this.customNodesOverlay,
+    };
+  }
+
   private getNode(nodeId: string): SurveyQuestionNode | null {
-    return (
-      this.customNodesOverlay[nodeId] || ADAPTIVE_SURVEY_NODES[nodeId] || null
-    );
+    const map = this.getActiveTreeMap();
+    return map[nodeId] || null;
   }
 
   async getOrCreateState(userId: string) {
     const uObjId = new Types.ObjectId(userId);
     let survey = await this.surveyModel.findOne({ userId: uObjId }).exec();
     if (!survey) {
+      const entryId = this.activeEntryNodeId;
       survey = await this.surveyModel.create({
         userId: uObjId,
         status: 'in_progress',
         isMinimizedToCorner: false,
-        currentQuestionId: 'founder_starting_point',
-        visitedNodeHistory: ['founder_starting_point'],
+        currentQuestionId: entryId,
+        visitedNodeHistory: [entryId],
         currentStepIndex: 1,
         estimatedTotalSteps: 11,
         completionPercentage: 8,
@@ -139,13 +191,14 @@ export class OnboardingService {
     const dynamicContext = this.extractTopicAndAudience(cleaned);
 
     if (!survey) {
+      const entryId = this.activeEntryNodeId;
       survey = await this.surveyModel.create({
         userId: uObjId,
         initialChatPrompt: cleaned,
         status: 'in_progress',
         isMinimizedToCorner: false,
-        currentQuestionId: 'founder_starting_point',
-        visitedNodeHistory: ['founder_starting_point'],
+        currentQuestionId: entryId,
+        visitedNodeHistory: [entryId],
         currentStepIndex: 1,
         estimatedTotalSteps: 11,
         completionPercentage: 8,
@@ -347,47 +400,272 @@ export class OnboardingService {
     return this.formatSurveyResponse(survey!);
   }
 
-  async importCustomQuestionTree(nodes: SurveyQuestionNode[]) {
+  private sanitizeQuestionNode(
+    raw: any,
+    fallbackDefaultNext = 'COMPLETED',
+  ): SurveyQuestionNode {
+    const id = String(raw?.id || '').trim();
+    const prompt = String(raw?.prompt || '').trim();
+    if (!id || !prompt) {
+      throw new BadRequestException('Every question node requires non-empty id and prompt');
+    }
+    const type: 'question' | 'milestone' =
+      raw?.type === 'milestone' ? 'milestone' : 'question';
+    const defaultNextNodeId = String(
+      raw?.defaultNextNodeId || fallbackDefaultNext,
+    ).trim();
+
+    const options = Array.isArray(raw?.options)
+      ? raw.options.map((opt: any, idx: number) => {
+          const title = String(opt?.title || '').trim();
+          if (!title) {
+            throw new BadRequestException(
+              `Question "${id}" option #${idx + 1} title cannot be empty`,
+            );
+          }
+          return {
+            id: String(opt?.id || `opt_${idx + 1}`).trim(),
+            number: Number(opt?.number) || idx + 1,
+            title,
+            subtitle: opt?.subtitle ? String(opt.subtitle).trim() : '',
+            tag: opt?.tag ? String(opt.tag).trim() : undefined,
+            nextNodeId: String(opt?.nextNodeId || defaultNextNodeId).trim(),
+            mapsToCategory: opt?.mapsToCategory,
+            mapsToStage: opt?.mapsToStage,
+          };
+        })
+      : [];
+
+    const customScenarios = Array.isArray(raw?.customScenarios)
+      ? raw.customScenarios
+          .filter((s: any) => s && String(s.title || '').trim())
+          .map((s: any, idx: number) => ({
+            id: String(s.id || `scenario_${idx + 1}`).trim(),
+            title: String(s.title).trim(),
+            subtitle: s.subtitle ? String(s.subtitle).trim() : '',
+            nextNodeId: s.nextNodeId ? String(s.nextNodeId).trim() : undefined,
+          }))
+      : undefined;
+
+    return {
+      id,
+      type,
+      phase: String(raw?.phase || 'idea_branch').trim(),
+      prompt,
+      subtext: raw?.subtext ? String(raw.subtext).trim() : undefined,
+      milestoneBullets: Array.isArray(raw?.milestoneBullets)
+        ? raw.milestoneBullets
+        : undefined,
+      allowCustomInput: Boolean(raw?.allowCustomInput),
+      customInputPlaceholder: raw?.customInputPlaceholder
+        ? String(raw.customInputPlaceholder).trim()
+        : undefined,
+      options,
+      ...(customScenarios && customScenarios.length > 0 ? { customScenarios } : {}),
+      defaultNextNodeId,
+    };
+  }
+
+  private computeTreeDiff(
+    prevMap: Record<string, SurveyQuestionNode>,
+    nextMap: Record<string, SurveyQuestionNode>,
+  ) {
+    const added: string[] = [];
+    const modified: string[] = [];
+    const removed: string[] = [];
+
+    for (const id of Object.keys(nextMap)) {
+      if (!prevMap[id]) {
+        added.push(id);
+      } else if (JSON.stringify(prevMap[id]) !== JSON.stringify(nextMap[id])) {
+        modified.push(id);
+      }
+    }
+    for (const id of Object.keys(prevMap)) {
+      if (!nextMap[id]) {
+        removed.push(id);
+      }
+    }
+    return { added, modified, removed };
+  }
+
+  private async ensureInitialVersionSeeded(
+    baselineMap: Record<string, SurveyQuestionNode>,
+    baselineEntryId: string,
+  ) {
+    if (!this.versionModel) return;
+    const existingCount = await this.versionModel.countDocuments().exec();
+    if (existingCount > 0) return;
+
+    await this.versionModel.create({
+      versionNumber: 1,
+      versionTag: 'v1',
+      changeType: 'seed',
+      summary: 'Initial built-in Question Tree baseline',
+      changedNodeIds: Object.keys(baselineMap),
+      diff: { added: Object.keys(baselineMap), modified: [], removed: [] },
+      entryNodeId: baselineEntryId,
+      nodes: Object.values(baselineMap),
+      createdByEmail: 'system',
+      createdByName: 'System',
+      isActive: true,
+    });
+  }
+
+  private async recordTreeVersion(params: {
+    changeType: SurveyTreeChangeType;
+    summary: string;
+    changedNodeIds: string[];
+    diff: { added: string[]; modified: string[]; removed: string[] };
+    entryNodeId: string;
+    nextMap: Record<string, SurveyQuestionNode>;
+    actor?: { email?: string; name?: string };
+    baselineBeforeChange?: Record<string, SurveyQuestionNode>;
+  }) {
+    const nodesArray = Object.values(params.nextMap);
+    this.activeTreeMap = { ...params.nextMap };
+    this.activeEntryNodeId = params.entryNodeId;
+
+    if (!this.versionModel) {
+      return {
+        versionNumber: 1,
+        versionTag: 'v1',
+        summary: params.summary,
+        changedNodeIds: params.changedNodeIds,
+        diff: params.diff,
+      };
+    }
+
+    if (params.baselineBeforeChange) {
+      await this.ensureInitialVersionSeeded(
+        params.baselineBeforeChange,
+        this.activeEntryNodeId,
+      );
+    }
+
+    const latest = await this.versionModel
+      .findOne()
+      .sort({ versionNumber: -1 })
+      .select('versionNumber')
+      .lean()
+      .exec();
+
+    const nextNum = (latest?.versionNumber || 0) + 1;
+    const versionTag = `v${nextNum}`;
+
+    await this.versionModel.updateMany({}, { $set: { isActive: false } }).exec();
+    const created = await this.versionModel.create({
+      versionNumber: nextNum,
+      versionTag,
+      changeType: params.changeType,
+      summary: params.summary,
+      changedNodeIds: params.changedNodeIds,
+      diff: params.diff,
+      entryNodeId: params.entryNodeId,
+      nodes: nodesArray,
+      createdByEmail: params.actor?.email || 'admin',
+      createdByName: params.actor?.name || 'Admin',
+      isActive: true,
+    });
+
+    return {
+      versionNumber: created.versionNumber,
+      versionTag: created.versionTag,
+      changeType: created.changeType,
+      summary: created.summary,
+      changedNodeIds: created.changedNodeIds,
+      diff: created.diff,
+      entryNodeId: created.entryNodeId,
+      createdByEmail: created.createdByEmail,
+      createdByName: created.createdByName,
+      createdAt: (created as any).createdAt,
+      isActive: true,
+    };
+  }
+
+  async importCustomQuestionTree(
+    nodes: any[],
+    opts?: {
+      mode?: 'merge' | 'replace';
+      entryNodeId?: string;
+      summary?: string;
+      actor?: { email?: string; name?: string };
+    },
+  ) {
     if (!Array.isArray(nodes) || nodes.length === 0) {
       throw new BadRequestException('Provide a non-empty array of survey nodes');
     }
-    for (const node of nodes) {
-      if (node.id && node.prompt) {
-        this.customNodesOverlay[node.id] = node;
-        if (this.overrideModel) {
-          await this.overrideModel
-            .findOneAndUpdate(
-              { nodeId: node.id },
-              { $set: { nodeId: node.id, node } },
-              { upsert: true, new: true },
-            )
-            .exec();
+
+    const mode: 'merge' | 'replace' = opts?.mode === 'replace' ? 'replace' : 'merge';
+    const prevMap = this.getActiveTreeMap();
+    const nextMap: Record<string, SurveyQuestionNode> =
+      mode === 'replace' ? {} : { ...prevMap };
+
+    const importedIds: string[] = [];
+    for (const raw of nodes) {
+      const sanitized = this.sanitizeQuestionNode(raw);
+      nextMap[sanitized.id] = sanitized;
+      importedIds.push(sanitized.id);
+    }
+
+    const entryNodeId =
+      typeof opts?.entryNodeId === 'string' && opts.entryNodeId.trim() && nextMap[opts.entryNodeId.trim()]
+        ? opts.entryNodeId.trim()
+        : nextMap[this.activeEntryNodeId]
+          ? this.activeEntryNodeId
+          : importedIds[0];
+
+    // Verify all option / default routing links target valid nodes or 'COMPLETED'.
+    const brokenLinks: string[] = [];
+    for (const node of Object.values(nextMap)) {
+      if (node.defaultNextNodeId !== 'COMPLETED' && !nextMap[node.defaultNextNodeId]) {
+        brokenLinks.push(`${node.id} (default -> "${node.defaultNextNodeId}")`);
+      }
+      for (const opt of node.options || []) {
+        if (opt.nextNodeId !== 'COMPLETED' && !nextMap[opt.nextNodeId]) {
+          brokenLinks.push(`${node.id} option "${opt.title}" -> "${opt.nextNodeId}"`);
         }
       }
     }
+    if (brokenLinks.length > 0) {
+      throw new BadRequestException(
+        `Broken branch target(s): ${brokenLinks.slice(0, 4).join('; ')}`,
+      );
+    }
+
+    // Also mirror into customNodesOverlay for legacy tests if not versioned.
+    for (const id of importedIds) {
+      this.customNodesOverlay[id] = nextMap[id];
+    }
+
+    const diff = this.computeTreeDiff(prevMap, nextMap);
+    const summary =
+      (opts?.summary || '').trim() ||
+      `JSON import (${mode}): ${diff.added.length} added, ${diff.modified.length} modified, ${diff.removed.length} removed`;
+
+    const version = await this.recordTreeVersion({
+      changeType: 'json_import',
+      summary,
+      changedNodeIds: importedIds,
+      diff,
+      entryNodeId,
+      nextMap,
+      actor: opts?.actor,
+      baselineBeforeChange: prevMap,
+    });
+
     return {
-      importedCount: Object.keys(this.customNodesOverlay).length,
-      activeNodeIds: Object.keys({
-        ...ADAPTIVE_SURVEY_NODES,
-        ...this.customNodesOverlay,
-      }),
+      importedCount: importedIds.length,
+      activeNodeIds: Object.keys(nextMap),
+      entryNodeId,
+      mode,
+      diff,
+      version,
     };
   }
 
   async getQuestionTreeForAdmin() {
-    if (this.overrideModel) {
-      const saved = await this.overrideModel.find().lean().exec();
-      for (const doc of saved) {
-        if (doc?.nodeId && doc?.node) {
-          this.customNodesOverlay[doc.nodeId] = doc.node as SurveyQuestionNode;
-        }
-      }
-    }
-
-    const merged: Record<string, SurveyQuestionNode> = {
-      ...ADAPTIVE_SURVEY_NODES,
-      ...this.customNodesOverlay,
-    };
+    const merged = this.getActiveTreeMap();
 
     const incomingMap = new Map<string, Set<string>>();
     for (const n of Object.values(merged)) {
@@ -401,18 +679,198 @@ export class OnboardingService {
       }
     }
 
+    let activeVersion: any = {
+      versionNumber: 1,
+      versionTag: 'v1',
+      summary: 'Initial built-in Question Tree baseline',
+      changeType: 'seed',
+    };
+    let totalVersions = 1;
+
+    if (this.versionModel) {
+      const [activeDoc, count] = await Promise.all([
+        this.versionModel.findOne({ isActive: true }).sort({ versionNumber: -1 }).lean().exec(),
+        this.versionModel.countDocuments().exec(),
+      ]);
+      if (activeDoc) {
+        activeVersion = {
+          versionNumber: activeDoc.versionNumber,
+          versionTag: activeDoc.versionTag,
+          summary: activeDoc.summary,
+          changeType: activeDoc.changeType,
+          createdByEmail: activeDoc.createdByEmail,
+          createdAt: (activeDoc as any).createdAt,
+        };
+      }
+      if (count > 0) totalVersions = count;
+    }
+
     return {
-      entryNodeId: 'founder_starting_point',
-      nodes: Object.values(merged).map((node) => ({
-        ...node,
-        isCustomized: Boolean(this.customNodesOverlay[node.id]),
-        incomingFrom: Array.from(incomingMap.get(node.id) || []),
-      })),
+      entryNodeId: this.activeEntryNodeId,
+      activeVersion,
+      totalVersions,
+      nodes: Object.values(merged).map((node) => {
+        const builtIn = ADAPTIVE_SURVEY_NODES[node.id];
+        const isCustomized =
+          !builtIn || JSON.stringify(builtIn) !== JSON.stringify(node);
+        return {
+          ...node,
+          isCustomized,
+          incomingFrom: Array.from(incomingMap.get(node.id) || []),
+        };
+      }),
     };
   }
 
-  async updateQuestionNode(nodeId: string, patch: Partial<SurveyQuestionNode>) {
-    const existing = this.getNode(nodeId);
+  async exportQuestionTree() {
+    const tree = await this.getQuestionTreeForAdmin();
+    return {
+      schemaVersion: '1.0',
+      versionNumber: tree.activeVersion.versionNumber,
+      versionTag: tree.activeVersion.versionTag,
+      exportedAt: new Date().toISOString(),
+      entryNodeId: tree.entryNodeId,
+      summary: tree.activeVersion.summary,
+      nodes: tree.nodes.map(({ isCustomized: _c, incomingFrom: _i, ...clean }) => clean),
+    };
+  }
+
+  async listQuestionTreeVersions() {
+    if (!this.versionModel) {
+      const merged = this.getActiveTreeMap();
+      return [
+        {
+          versionNumber: 1,
+          versionTag: 'v1',
+          changeType: 'seed',
+          summary: 'Built-in active Question Tree',
+          changedNodeIds: [],
+          diff: { added: [], modified: [], removed: [] },
+          entryNodeId: this.activeEntryNodeId,
+          nodeCount: Object.keys(merged).length,
+          createdByEmail: 'system',
+          createdByName: 'System',
+          isActive: true,
+        },
+      ];
+    }
+
+    const docs = await this.versionModel
+      .find()
+      .sort({ versionNumber: -1 })
+      .limit(100)
+      .lean()
+      .exec();
+
+    if (docs.length === 0) {
+      const merged = this.getActiveTreeMap();
+      return [
+        {
+          versionNumber: 1,
+          versionTag: 'v1',
+          changeType: 'seed',
+          summary: 'Initial built-in Question Tree baseline',
+          changedNodeIds: Object.keys(merged),
+          diff: { added: Object.keys(merged), modified: [], removed: [] },
+          entryNodeId: this.activeEntryNodeId,
+          nodeCount: Object.keys(merged).length,
+          createdByEmail: 'system',
+          createdByName: 'System',
+          isActive: true,
+        },
+      ];
+    }
+
+    return docs.map((d: any) => ({
+      versionNumber: d.versionNumber,
+      versionTag: d.versionTag,
+      changeType: d.changeType,
+      summary: d.summary,
+      changedNodeIds: d.changedNodeIds || [],
+      diff: d.diff || { added: [], modified: [], removed: [] },
+      entryNodeId: d.entryNodeId,
+      nodeCount: Array.isArray(d.nodes) ? d.nodes.length : 0,
+      createdByEmail: d.createdByEmail || '',
+      createdByName: d.createdByName || '',
+      isActive: Boolean(d.isActive),
+      createdAt: d.createdAt,
+    }));
+  }
+
+  async getQuestionTreeVersion(versionNumber: number) {
+    if (!this.versionModel) {
+      return this.exportQuestionTree();
+    }
+    const doc = await this.versionModel
+      .findOne({ versionNumber })
+      .lean()
+      .exec();
+    if (!doc) {
+      throw new BadRequestException(`Question tree version v${versionNumber} not found`);
+    }
+    return {
+      schemaVersion: '1.0',
+      versionNumber: doc.versionNumber,
+      versionTag: doc.versionTag,
+      changeType: doc.changeType,
+      summary: doc.summary,
+      entryNodeId: doc.entryNodeId,
+      nodes: doc.nodes || [],
+      createdAt: (doc as any).createdAt,
+    };
+  }
+
+  async restoreQuestionTreeVersion(
+    versionNumber: number,
+    actor?: { email?: string; name?: string },
+  ) {
+    if (!this.versionModel) {
+      throw new BadRequestException('Version history store unavailable');
+    }
+    const targetDoc = await this.versionModel
+      .findOne({ versionNumber })
+      .lean()
+      .exec();
+    if (!targetDoc || !Array.isArray(targetDoc.nodes) || targetDoc.nodes.length === 0) {
+      throw new BadRequestException(`Version v${versionNumber} not found`);
+    }
+
+    const prevMap = this.getActiveTreeMap();
+    const nextMap: Record<string, SurveyQuestionNode> = {};
+    for (const raw of targetDoc.nodes) {
+      const sanitized = this.sanitizeQuestionNode(raw);
+      nextMap[sanitized.id] = sanitized;
+    }
+
+    const entryId =
+      targetDoc.entryNodeId && nextMap[targetDoc.entryNodeId]
+        ? targetDoc.entryNodeId
+        : Object.keys(nextMap)[0];
+    const diff = this.computeTreeDiff(prevMap, nextMap);
+
+    const version = await this.recordTreeVersion({
+      changeType: 'version_restore',
+      summary: `Restored snapshot from ${targetDoc.versionTag} (${targetDoc.summary})`,
+      changedNodeIds: [...diff.added, ...diff.modified, ...diff.removed],
+      diff,
+      entryNodeId: entryId,
+      nextMap,
+      actor,
+    });
+
+    return {
+      restoredFrom: targetDoc.versionTag,
+      version,
+    };
+  }
+
+  async updateQuestionNode(
+    nodeId: string,
+    patch: Partial<SurveyQuestionNode> & { changeNote?: string },
+    actor?: { email?: string; name?: string },
+  ) {
+    const prevMap = this.getActiveTreeMap();
+    const existing = prevMap[nodeId];
     if (!existing) {
       throw new BadRequestException(`Question node "${nodeId}" not found`);
     }
@@ -446,6 +904,17 @@ export class OnboardingService {
         })
       : existing.options;
 
+    const nextScenarios = Array.isArray(patch.customScenarios)
+      ? patch.customScenarios
+          .filter((s) => s && String(s.title || '').trim())
+          .map((s, idx) => ({
+            id: String(s.id || `scenario_${idx + 1}`).trim(),
+            title: String(s.title).trim(),
+            subtitle: s.subtitle ? String(s.subtitle).trim() : '',
+            nextNodeId: s.nextNodeId ? String(s.nextNodeId).trim() : undefined,
+          }))
+      : existing.customScenarios;
+
     const updated: SurveyQuestionNode = {
       ...existing,
       prompt,
@@ -467,8 +936,12 @@ export class OnboardingService {
           ? patch.defaultNextNodeId.trim()
           : existing.defaultNextNodeId,
       options: nextOptions,
+      ...(nextScenarios && nextScenarios.length > 0
+        ? { customScenarios: nextScenarios }
+        : { customScenarios: undefined }),
     };
 
+    const nextMap = { ...prevMap, [nodeId]: updated };
     this.customNodesOverlay[nodeId] = updated;
     if (this.overrideModel) {
       await this.overrideModel
@@ -480,26 +953,63 @@ export class OnboardingService {
         .exec();
     }
 
+    const diff = this.computeTreeDiff(prevMap, nextMap);
+    const summary =
+      typeof patch.changeNote === 'string' && patch.changeNote.trim()
+        ? `${nodeId}: ${patch.changeNote.trim()}`
+        : `Edited question "${nodeId}"`;
+
+    const version = await this.recordTreeVersion({
+      changeType: 'question_edit',
+      summary,
+      changedNodeIds: [nodeId],
+      diff,
+      entryNodeId: this.activeEntryNodeId,
+      nextMap,
+      actor,
+      baselineBeforeChange: prevMap,
+    });
+
     return {
       ...updated,
       isCustomized: true,
+      version,
     };
   }
 
-  async resetQuestionNode(nodeId: string) {
+  async resetQuestionNode(
+    nodeId: string,
+    actor?: { email?: string; name?: string },
+  ) {
     const builtIn = ADAPTIVE_SURVEY_NODES[nodeId];
     if (!builtIn) {
       throw new BadRequestException(
         `No built-in default found for question "${nodeId}"`,
       );
     }
+    const prevMap = this.getActiveTreeMap();
+    const nextMap = { ...prevMap, [nodeId]: builtIn };
     delete this.customNodesOverlay[nodeId];
     if (this.overrideModel) {
       await this.overrideModel.deleteOne({ nodeId }).exec();
     }
+
+    const diff = this.computeTreeDiff(prevMap, nextMap);
+    const version = await this.recordTreeVersion({
+      changeType: 'question_reset',
+      summary: `Reset question "${nodeId}" to built-in default`,
+      changedNodeIds: [nodeId],
+      diff,
+      entryNodeId: this.activeEntryNodeId,
+      nextMap,
+      actor,
+      baselineBeforeChange: prevMap,
+    });
+
     return {
       ...builtIn,
       isCustomized: false,
+      version,
     };
   }
 
@@ -507,15 +1017,17 @@ export class OnboardingService {
     const uObjId = new Types.ObjectId(userId);
     const clean = (initialPrompt || '').trim();
     const dynamicContext = this.extractTopicAndAudience(clean);
+    const entryId = this.activeEntryNodeId;
+    const totalCount = Math.max(5, Object.keys(this.getActiveTreeMap()).length - 3);
 
     const setPayload: Record<string, any> = {
       status: 'in_progress',
       isMinimizedToCorner: false,
-      currentQuestionId: 'founder_starting_point',
-      visitedNodeHistory: ['founder_starting_point'],
+      currentQuestionId: entryId,
+      visitedNodeHistory: [entryId],
       currentStepIndex: 1,
-      estimatedTotalSteps: 11,
-      completionPercentage: 8,
+      estimatedTotalSteps: totalCount,
+      completionPercentage: Math.round((1 / totalCount) * 100),
       answers: [],
       dynamicContext,
       synthesizedMission: '',
@@ -551,6 +1063,20 @@ export class OnboardingService {
   generateCustomScenarios(questionId: string, customInput: string) {
     const clean = (customInput || '').trim();
     const snippet = clean.length > 48 ? clean.slice(0, 45) + '...' : clean;
+    const node = this.getNode(questionId);
+    if (node?.customScenarios && node.customScenarios.length > 0) {
+      return {
+        questionId,
+        customInput: clean,
+        scenarios: node.customScenarios.map((sc, idx) => ({
+          id: sc.id,
+          number: idx + 1,
+          title: sc.title.replace(/\{input\}/gi, snippet || 'your idea'),
+          subtitle: (sc.subtitle || '').replace(/\{input\}/gi, snippet || 'your idea'),
+          nextNodeId: sc.nextNodeId,
+        })),
+      };
+    }
     return {
       questionId,
       customInput: clean,
