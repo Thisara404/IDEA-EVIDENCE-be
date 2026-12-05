@@ -114,7 +114,26 @@ export class DropoffEmailService implements OnModuleInit, OnModuleDestroy {
       const subject = `Continue validating your idea — you're ${survey.completionPercentage}% through setup`;
       const htmlBody = `
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; border: 1px solid #e2e8f0; border-radius: 16px; background: #ffffff; color: #0f172a;">
-          <p style="font-size: 13px; color: #64748b; margin: 0 0 8px;">IdeaEvidence · Personalized Validation Roadmap</p>
+          <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 0 0 14px; border-collapse: collapse;">
+            <tr>
+              <td style="vertical-align: middle; padding-right: 8px;">
+                <svg width="24" height="24" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M48.6 4 L15.5 27 L33 39.9 L22.9 63.3 Z" fill="#6462F3" />
+                  <path d="M15.5 27 L22.9 63.3 L4 73 Z" fill="#5745FB" />
+                  <path d="M22.9 68.9 L5.4 77.6 L48.6 96 Z" fill="#5445FA" />
+                  <path d="M77.1 68.9 L94.6 77.6 L51.4 96 Z" fill="#5445FA" />
+                  <path d="M51.4 4 L84.5 27 L67.1 40.3 Z" fill="#15B881" />
+                  <path d="M88.6 43 L96 73 L77.1 63.3 L75 58.5 Z" fill="#16B781" />
+                  <path d="M36.7 50.5 L50.5 77.6 L31.4 61.5 Z" fill="#706CF6" />
+                  <path d="M36.7 50.5 L49.8 60.6 L94.6 26.5 L50.5 77.6 Z" fill="#4736EE" />
+                </svg>
+              </td>
+              <td style="vertical-align: middle; font-size: 14px; letter-spacing: -0.025em; line-height: 1;">
+                <strong style="font-weight: 700; color: #0f172a;">Idea</strong><span style="font-weight: 400; color: #334155;">Evidence</span>
+                <span style="font-size: 13px; color: #64748b; font-weight: 400;"> · Personalized Validation Roadmap</span>
+              </td>
+            </tr>
+          </table>
           <h2 style="font-size: 20px; font-weight: 700; margin: 0 0 12px;">Hi ${user.name}, pick up right where you left off</h2>
           <p style="font-size: 14px; line-height: 1.6; color: #334155;">
             You completed <strong>${survey.completionPercentage}%</strong> of your quick idea clarification survey${survey.initialChatPrompt ? ` for <em>"${survey.initialChatPrompt}"</em>` : ''} and paused on step: <strong>${stepLabel}</strong>.
