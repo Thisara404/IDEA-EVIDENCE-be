@@ -138,24 +138,24 @@ jobs:
             URL="http://127.0.0.1:${BE_PORT}/api/v1/health"
             check_url() {
               if command -v curl >/dev/null 2>&1; then
-                curl -fsS --connect-timeout 2 --max-time 5 "$1" >/dev/null 2>&1
+                curl -fsS --connect-timeout 3 --max-time 8 "$1" >/dev/null 2>&1
               else
-                wget -qO- --tries=1 --timeout=5 "$1" >/dev/null 2>&1
+                wget -q -T 8 -O /dev/null "$1" >/dev/null 2>&1
               fi
             }
 
             echo "Waiting for backend healthcheck on ${URL}..."
             sleep 2
-            for i in $(seq 1 15); do
+            for i in $(seq 1 36); do
               if check_url "$URL"; then
                 echo "Backend healthy ($IMAGE)"
                 docker image prune -f --filter "dangling=true" --filter "label=app=idea-evidence-be" || true
                 exit 0
               fi
-              sleep 3
+              sleep 5
             done
 
-            echo "ERROR: Backend healthcheck failed after 45s"
+            echo "ERROR: Backend healthcheck failed after 180s"
             docker ps -a --filter name=idea_evidence_be || true
             docker logs --tail 50 idea_evidence_be || true
             exit 1
