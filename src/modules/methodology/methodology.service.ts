@@ -3,10 +3,14 @@ import {
   Injectable,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import {
+  BenchmarkDimsMap,
+  BenchmarkPreset,
+  BenchmarkPresetDocument,
   ExperimentTemplate,
   ExperimentTemplateDocument,
   Framework,
@@ -22,6 +26,99 @@ import {
   INITIAL_FRAMEWORKS,
 } from './methodology-seed.data';
 
+export const DEFAULT_BENCHMARK_PRESETS: Array<{
+  slug: string;
+  name: string;
+  group: 'it' | 'non_it';
+  categoryTag: string;
+  notes: string;
+  sources: string[];
+  dims: BenchmarkDimsMap;
+  totalPercent: number;
+  isDefault: boolean;
+  sortOrder: number;
+  isActive: boolean;
+}> = [
+  {
+    slug: 'airbnb',
+    name: 'Airbnb (2008)',
+    group: 'it',
+    categoryTag: 'Software & Marketplace',
+    notes: 'First 3 paying conference airbed guests + photo-tested hosts in NYC.',
+    sources: [],
+    dims: { problem: 24, market: 24, readiness: 14, monetization: 18, founder: 14 },
+    totalPercent: 94,
+    isDefault: true,
+    sortOrder: 1,
+    isActive: true,
+  },
+  {
+    slug: 'uber',
+    name: 'Uber (2009)',
+    group: 'it',
+    categoryTag: 'Mobile App & Dispatch',
+    notes: 'SMS black-car dispatch pilot in San Francisco with repeat rides.',
+    sources: [],
+    dims: { problem: 24, market: 25, readiness: 15, monetization: 20, founder: 15 },
+    totalPercent: 99,
+    isDefault: false,
+    sortOrder: 2,
+    isActive: true,
+  },
+  {
+    slug: 'canva',
+    name: 'Canva (2012)',
+    group: 'it',
+    categoryTag: 'SaaS Product',
+    notes: '50,000 waitlist signups and paid FusionBooks yearbook validation.',
+    sources: [],
+    dims: { problem: 25, market: 25, readiness: 15, monetization: 20, founder: 15 },
+    totalPercent: 100,
+    isDefault: false,
+    sortOrder: 3,
+    isActive: true,
+  },
+  {
+    slug: 'starbucks_early',
+    name: 'Starbucks (Early Café Store)',
+    group: 'non_it',
+    categoryTag: 'Retail & F&B',
+    notes: 'High repeat foot-traffic validation & premium unit margins at Pike Place.',
+    sources: [],
+    dims: { problem: 23, market: 23, readiness: 13, monetization: 18, founder: 14 },
+    totalPercent: 91,
+    isDefault: true,
+    sortOrder: 1,
+    isActive: true,
+  },
+  {
+    slug: 'chobani_batch',
+    name: 'Chobani (First Shelf Batch)',
+    group: 'non_it',
+    categoryTag: 'Physical Product',
+    notes: 'Direct local grocer trial shelves & repeat sell-through proof before scale.',
+    sources: [],
+    dims: { problem: 23, market: 23, readiness: 14, monetization: 19, founder: 14 },
+    totalPercent: 93,
+    isDefault: false,
+    sortOrder: 2,
+    isActive: true,
+  },
+  {
+    slug: 'servicemaster_route',
+    name: 'ServiceMaster (Local Service Route)',
+    group: 'non_it',
+    categoryTag: 'Service & Operations',
+    notes: 'Recurring B2B/household service contracts with verifiable retention.',
+    sources: [],
+    dims: { problem: 22, market: 22, readiness: 13, monetization: 18, founder: 13 },
+    totalPercent: 88,
+    isDefault: false,
+    sortOrder: 3,
+    isActive: true,
+  },
+];
+
 @Injectable()
 export class MethodologyService implements OnModuleInit {
   constructor(
@@ -34,6 +131,9 @@ export class MethodologyService implements OnModuleInit {
     @InjectModel(Hypothesis.name)
     private readonly hypothesisModel: Model<HypothesisDocument>,
     private readonly projectsService: ProjectsService,
+    @Optional()
+    @InjectModel(BenchmarkPreset.name)
+    private readonly benchmarkModel?: Model<BenchmarkPresetDocument>,
   ) {}
 
   async onModuleInit() {
@@ -48,6 +148,15 @@ export class MethodologyService implements OnModuleInit {
     const templateCount = await this.templateModel.countDocuments().exec();
     if (templateCount === 0) {
       await this.templateModel.insertMany(INITIAL_EXPERIMENT_TEMPLATES);
+    }
+    await this.ensureBenchmarksSeeded();
+  }
+
+  async ensureBenchmarksSeeded() {
+    if (!this.benchmarkModel) return;
+    const count = await this.benchmarkModel.countDocuments().exec();
+    if (count === 0) {
+      await this.benchmarkModel.insertMany(DEFAULT_BENCHMARK_PRESETS);
     }
   }
 
@@ -286,5 +395,252 @@ export class MethodologyService implements OnModuleInit {
       ...dto,
       version: 1,
     });
+  }
+
+  private sanitizeBenchmarkItem(raw: any, index: number) {
+    const name = String(raw?.name || raw?.title || '').trim().slice(0, 100);
+    if (!name) {
+      throw new BadRequestException(
+        `Benchmark #${index + 1} requires a non-empty name`,
+      );
+    }
+    const group: 'it' | 'non_it' =
+      raw?.group === 'it' || raw?.group === 'software' ? 'it' : 'non_it';
+
+    const rawDims = raw?.dims || raw || {};
+    const rawVals = [
+      rawDims.problem,
+      rawDims.market,
+      rawDims.readiness,
+      rawDims.monetization,
+      rawDims.founder ?? rawDims.founderFit,
+    ].map((v) => Number(v) || 0);
+    const asPercent = rawVals.some((v) => v > 25);
+
+    const clampDim = (v: number, max: number) => {
+      const scaled = asPercent ? (v / 100) * max : v;
+      if (!Number.isFinite(scaled)) return 0;
+      return Math.max(0, Math.min(max, Math.round(scaled)));
+    };
+
+    const dims: BenchmarkDimsMap = {
+      problem: clampDim(rawVals[0], 25),
+      market: clampDim(rawVals[1], 25),
+      readiness: clampDim(rawVals[2], 15),
+      monetization: clampDim(rawVals[3], 20),
+      founder: clampDim(rawVals[4], 15),
+    };
+    const totalPercent =
+      dims.problem + dims.market + dims.readiness + dims.monetization + dims.founder;
+
+    const rawSlug = String(raw?.slug || raw?.id || name)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+    const slug = rawSlug || `benchmark_${index + 1}`;
+
+    return {
+      slug,
+      name,
+      group,
+      categoryTag: String(raw?.categoryTag || raw?.category || '').trim().slice(0, 60),
+      notes: String(raw?.notes || raw?.evidence || '').trim().slice(0, 400),
+      sources: Array.isArray(raw?.sources)
+        ? raw.sources.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 5)
+        : [],
+      dims,
+      totalPercent,
+      isDefault: Boolean(raw?.isDefault),
+      sortOrder: typeof raw?.sortOrder === 'number' ? raw.sortOrder : index + 1,
+      isActive: typeof raw?.isActive === 'boolean' ? raw.isActive : true,
+    };
+  }
+
+  private formatBenchmarkDoc(doc: any) {
+    return {
+      id: doc.slug,
+      slug: doc.slug,
+      name: doc.name,
+      group: doc.group as 'it' | 'non_it',
+      categoryTag: doc.categoryTag || '',
+      notes: doc.notes || '',
+      sources: Array.isArray(doc.sources) ? doc.sources : [],
+      dims: doc.dims,
+      totalPercent: doc.totalPercent,
+      isDefault: Boolean(doc.isDefault),
+      sortOrder: doc.sortOrder ?? 0,
+      isActive: doc.isActive !== false,
+    };
+  }
+
+  async listBenchmarks(group?: 'it' | 'non_it') {
+    await this.ensureBenchmarksSeeded();
+    if (!this.benchmarkModel) {
+      const list = group
+        ? DEFAULT_BENCHMARK_PRESETS.filter((b) => b.group === group)
+        : DEFAULT_BENCHMARK_PRESETS;
+      return list.map((b) => this.formatBenchmarkDoc(b));
+    }
+    const filter: any = { isActive: true };
+    if (group === 'it' || group === 'non_it') {
+      filter.group = group;
+    }
+    const docs = await this.benchmarkModel
+      .find(filter)
+      .sort({ isDefault: -1, sortOrder: 1, name: 1 })
+      .lean()
+      .exec();
+    return docs.map((d) => this.formatBenchmarkDoc(d));
+  }
+
+  async exportBenchmarks() {
+    const benchmarks = await this.listBenchmarks();
+    return {
+      schemaVersion: '1.0',
+      exportedAt: new Date().toISOString(),
+      count: benchmarks.length,
+      benchmarks: benchmarks.map(({ id: _id, ...rest }) => rest),
+    };
+  }
+
+  async importBenchmarks(payload: {
+    benchmarks: any[];
+    mode?: 'merge' | 'replace';
+  }) {
+    if (!this.benchmarkModel) {
+      throw new BadRequestException('Benchmark store unavailable');
+    }
+    if (!Array.isArray(payload?.benchmarks) || payload.benchmarks.length === 0) {
+      throw new BadRequestException(
+        'Provide a non-empty benchmarks array in your JSON.',
+      );
+    }
+
+    const mode: 'merge' | 'replace' =
+      payload.mode === 'replace' ? 'replace' : 'merge';
+
+    const sanitized = payload.benchmarks.map((item, idx) =>
+      this.sanitizeBenchmarkItem(item, idx),
+    );
+
+    // Ensure unique slugs in batch
+    const seen = new Set<string>();
+    const uniqueBatch = sanitized.map((item) => {
+      let candidate = item.slug;
+      let suffix = 2;
+      while (seen.has(candidate)) {
+        candidate = `${item.slug}_${suffix}`;
+        suffix += 1;
+      }
+      seen.add(candidate);
+      return { ...item, slug: candidate };
+    });
+
+    if (mode === 'replace') {
+      await this.benchmarkModel.deleteMany({}).exec();
+      await this.benchmarkModel.insertMany(uniqueBatch);
+    } else {
+      await this.ensureBenchmarksSeeded();
+      for (const item of uniqueBatch) {
+        if (item.isDefault) {
+          await this.benchmarkModel
+            .updateMany(
+              { group: item.group, slug: { $ne: item.slug } },
+              { $set: { isDefault: false } },
+            )
+            .exec();
+        }
+        await this.benchmarkModel
+          .findOneAndUpdate(
+            { slug: item.slug },
+            { $set: item },
+            { upsert: true, new: true, setDefaultsOnInsert: true },
+          )
+          .exec();
+      }
+    }
+
+    // Ensure each present group has at least one default
+    for (const grp of ['it', 'non_it'] as const) {
+      const hasDefault = await this.benchmarkModel
+        .exists({ group: grp, isActive: true, isDefault: true })
+        .exec();
+      if (!hasDefault) {
+        const firstInGrp = await this.benchmarkModel
+          .findOne({ group: grp, isActive: true })
+          .sort({ sortOrder: 1, name: 1 })
+          .exec();
+        if (firstInGrp) {
+          firstInGrp.isDefault = true;
+          await firstInGrp.save();
+        }
+      }
+    }
+
+    const benchmarks = await this.listBenchmarks();
+    return {
+      mode,
+      importedCount: uniqueBatch.length,
+      totalCount: benchmarks.length,
+      benchmarks,
+    };
+  }
+
+  async setDefaultBenchmark(slug: string) {
+    if (!this.benchmarkModel) {
+      throw new BadRequestException('Benchmark store unavailable');
+    }
+    const target = await this.benchmarkModel.findOne({ slug }).exec();
+    if (!target) {
+      throw new NotFoundException(`Benchmark "${slug}" not found`);
+    }
+    await this.benchmarkModel
+      .updateMany(
+        { group: target.group, slug: { $ne: slug } },
+        { $set: { isDefault: false } },
+      )
+      .exec();
+    target.isDefault = true;
+    await target.save();
+    return this.formatBenchmarkDoc(target);
+  }
+
+  async deleteBenchmark(slug: string) {
+    if (!this.benchmarkModel) {
+      throw new BadRequestException('Benchmark store unavailable');
+    }
+    const target = await this.benchmarkModel.findOne({ slug }).exec();
+    if (!target) {
+      throw new NotFoundException(`Benchmark "${slug}" not found`);
+    }
+    const wasDefault = Boolean(target.isDefault);
+    const grp = target.group;
+    await this.benchmarkModel.deleteOne({ _id: target._id }).exec();
+
+    if (wasDefault) {
+      const next = await this.benchmarkModel
+        .findOne({ group: grp, isActive: true })
+        .sort({ sortOrder: 1, name: 1 })
+        .exec();
+      if (next) {
+        next.isDefault = true;
+        await next.save();
+      }
+    }
+    return { deleted: slug };
+  }
+
+  async resetDefaultBenchmarks() {
+    if (!this.benchmarkModel) {
+      throw new BadRequestException('Benchmark store unavailable');
+    }
+    await this.benchmarkModel.deleteMany({}).exec();
+    await this.benchmarkModel.insertMany(DEFAULT_BENCHMARK_PRESETS);
+    const benchmarks = await this.listBenchmarks();
+    return {
+      resetCount: benchmarks.length,
+      benchmarks,
+    };
   }
 }

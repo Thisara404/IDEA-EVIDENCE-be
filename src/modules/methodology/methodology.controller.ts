@@ -1,11 +1,13 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
   Post,
   Put,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { AdminGuard } from '../../common/admin.guard';
@@ -38,6 +40,43 @@ export class MethodologyController {
   @Put('methodology/experiment-templates')
   upsertTemplate(@Body() dto: any) {
     return this.methodologyService.upsertExperimentTemplate(dto);
+  }
+
+  @Get('methodology/benchmarks')
+  listBenchmarks(@Query('group') group?: 'it' | 'non_it') {
+    return this.methodologyService.listBenchmarks(group);
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('methodology/benchmarks/export')
+  exportBenchmarks() {
+    return this.methodologyService.exportBenchmarks();
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('methodology/benchmarks/import')
+  importBenchmarks(
+    @Body() body: { benchmarks: any[]; mode?: 'merge' | 'replace' },
+  ) {
+    return this.methodologyService.importBenchmarks(body);
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('methodology/benchmarks/reset')
+  resetDefaultBenchmarks() {
+    return this.methodologyService.resetDefaultBenchmarks();
+  }
+
+  @UseGuards(AdminGuard)
+  @Patch('methodology/benchmarks/:slug/default')
+  setDefaultBenchmark(@Param('slug') slug: string) {
+    return this.methodologyService.setDefaultBenchmark(slug);
+  }
+
+  @UseGuards(AdminGuard)
+  @Delete('methodology/benchmarks/:slug')
+  deleteBenchmark(@Param('slug') slug: string) {
+    return this.methodologyService.deleteBenchmark(slug);
   }
 
   @Get('projects/:projectId/recommendations')
