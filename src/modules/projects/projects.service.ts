@@ -13,6 +13,7 @@ import {
   AuditEventDocument,
   BusinessCategory,
   ClarificationQaItem,
+  CustomBenchmarkRecord,
   DevelopmentStage,
   Evidence,
   EvidenceDocument,
@@ -58,6 +59,7 @@ export interface UpdateProjectDto {
   stage?: DevelopmentStage;
   status?: 'active' | 'archived';
   currentStep?: number;
+  customBenchmarks?: CustomBenchmarkRecord[];
 }
 
 export interface UpdateScorecardParamDto {
@@ -223,6 +225,35 @@ export class ProjectsService {
     if (dto.stage) project.stage = dto.stage;
     if (dto.status) project.status = dto.status;
     if (typeof dto.currentStep === 'number') project.currentStep = dto.currentStep;
+
+    if (Array.isArray(dto.customBenchmarks)) {
+      const clamp = (val: unknown, max: number) => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return 0;
+        return Math.max(0, Math.min(max, Math.round(n)));
+      };
+      project.customBenchmarks = dto.customBenchmarks
+        .slice(0, 25)
+        .filter((item) => item && typeof item.name === 'string' && item.name.trim())
+        .map((item, idx) => {
+          const problem = clamp(item.dims?.problem, 25);
+          const market = clamp(item.dims?.market, 25);
+          const readiness = clamp(item.dims?.readiness, 15);
+          const monetization = clamp(item.dims?.monetization, 20);
+          const founder = clamp(item.dims?.founder, 15);
+          const dims = { problem, market, readiness, monetization, founder };
+          const totalPercent = problem + market + readiness + monetization + founder;
+          return {
+            id: String(item.id || `custom_${idx + 1}`).trim().slice(0, 80),
+            name: item.name.trim().slice(0, 80),
+            group: item.group === 'it' || item.group === 'non_it' ? item.group : 'custom',
+            categoryTag: item.categoryTag ? String(item.categoryTag).trim().slice(0, 60) : undefined,
+            notes: item.notes ? String(item.notes).trim().slice(0, 500) : undefined,
+            totalPercent,
+            dims,
+          };
+        });
+    }
 
     await project.save();
     return project;

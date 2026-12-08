@@ -17,3 +17,4 @@ export * from './survey-node-override.schema';
 export * from './survey-tree-version.schema';
 export * from './email-notification-log.schema';
 export * from './chat-thread.schema';
+export * from './benchmark-preset.schema';

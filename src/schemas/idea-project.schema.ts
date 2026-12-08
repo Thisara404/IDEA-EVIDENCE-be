@@ -18,6 +18,16 @@ export type DevelopmentStage =
   | 'mvp_testing'
   | 'early_traction';
 
+export interface CustomBenchmarkRecord {
+  id: string;
+  name: string;
+  group?: 'it' | 'non_it' | 'custom';
+  categoryTag?: string;
+  notes?: string;
+  totalPercent: number;
+  dims: Record<string, number>;
+}
+
 @Schema({ timestamps: true })
 export class IdeaProject {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
@@ -51,6 +61,9 @@ export class IdeaProject {
 
   @Prop({ type: Object, default: {} })
   scorecard: Record<string, Record<string, { score: number; verified: boolean }>>;
+
+  @Prop({ type: Array, default: [] })
+  customBenchmarks: CustomBenchmarkRecord[];
 }
 
 export const IdeaProjectSchema = SchemaFactory.createForClass(IdeaProject);
