@@ -3,6 +3,8 @@ import { MongooseModule } from '@nestjs/mongoose';
 import {
   BenchmarkPreset,
   BenchmarkPresetSchema,
+  BenchmarkVersion,
+  BenchmarkVersionSchema,
   ExperimentTemplate,
   ExperimentTemplateSchema,
   Framework,
@@ -21,6 +23,7 @@ import { MethodologyService } from './methodology.service';
     ProjectsModule,
     MongooseModule.forFeature([
       { name: BenchmarkPreset.name, schema: BenchmarkPresetSchema },
+      { name: BenchmarkVersion.name, schema: BenchmarkVersionSchema },
       { name: Framework.name, schema: FrameworkSchema },
       { name: FrameworkRecommendation.name, schema: FrameworkRecommendationSchema },
       { name: ExperimentTemplate.name, schema: ExperimentTemplateSchema },

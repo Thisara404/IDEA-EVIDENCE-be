@@ -37,6 +37,8 @@ import { AdminGuard } from './common/admin.guard';
 import { buildCoachSystemPrompt } from './modules/chat/agent/coach-prompt';
 import { CLARITY_PARAM_IDS, mergeIdeaFacts } from './modules/chat/agent/idea-story';
 import { SCORECARD_DEFINITIONS } from './modules/projects/scorecard-defaults';
+import { MethodologyService } from './modules/methodology/methodology.service';
+import { rankBenchmarksForIdea } from './modules/methodology/benchmark-matcher';
 import { computeRiskScore, isOriginVerified } from './schemas';
 
 describe('Startup Idea Validation Platform — Business Rules & Requirements Suite', () => {
@@ -1829,6 +1831,407 @@ describe('Startup Idea Validation Platform — Business Rules & Requirements Sui
       );
       expect(projectModel.deleteOne).toHaveBeenCalledWith({ _id: newProjectId });
       expect(methodologyService.generateProjectRecommendations).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Benchmarks: Idea Matching, Versioning & Agentic AI Integration', () => {
+    it('matches Non-IT and IT ideas to the right sector benchmarks instead of a single static default', () => {
+      const pool = [
+        {
+          id: 'airbnb',
+          slug: 'airbnb',
+          name: 'Airbnb (2008)',
+          group: 'it' as const,
+          categoryTag: 'Marketplaces & On-Demand',
+          notes: 'First paying conference airbed guests in NYC.',
+          sources: [],
+          dims: { problem: 24, market: 24, readiness: 14, monetization: 18, founder: 14 },
+          totalPercent: 94,
+          isDefault: true,
+          sortOrder: 1,
+          isActive: true,
+        },
+        {
+          id: 'canva',
+          slug: 'canva',
+          name: 'Canva (2012)',
+          group: 'it' as const,
+          categoryTag: 'B2B SaaS & Productivity',
+          notes: '50,000 waitlist signups and SaaS design tool validation.',
+          sources: [],
+          dims: { problem: 25, market: 25, readiness: 15, monetization: 20, founder: 15 },
+          totalPercent: 100,
+          isDefault: false,
+          sortOrder: 2,
+          isActive: true,
+        },
+        {
+          id: 'chipotle',
+          slug: 'chipotle',
+          name: 'Chipotle (1993)',
+          group: 'non_it' as const,
+          categoryTag: 'Retail & F&B',
+          notes: 'Neighborhood restaurant sold 1,000+ burritos/day near university.',
+          sources: [],
+          dims: { problem: 21, market: 23, readiness: 14, monetization: 19, founder: 14 },
+          totalPercent: 91,
+          isDefault: true,
+          sortOrder: 1,
+          isActive: true,
+        },
+        {
+          id: 'amul',
+          slug: 'amul',
+          name: 'Amul (1946)',
+          group: 'non_it' as const,
+          categoryTag: 'Agriculture & Agri-Processing',
+          notes: 'Smallholder milk cooperative bypassing middlemen.',
+          sources: [],
+          dims: { problem: 23, market: 22, readiness: 13, monetization: 18, founder: 14 },
+          totalPercent: 90,
+          isDefault: false,
+          sortOrder: 2,
+          isActive: true,
+        },
+      ];
+
+      const dairyRes = rankBenchmarksForIdea(
+        {
+          title: 'Valley Milk Coop',
+          shortSummary: 'Fresh dairy milk collected directly from farmers',
+          category: 'physical_product',
+          stage: 'idea',
+        },
+        pool,
+      );
+      expect(dairyRes.projectGroup).toBe('non_it');
+      expect(dairyRes.recommended[0].slug).toBe('amul');
+
+      const saasRes = rankBenchmarksForIdea(
+        {
+          title: 'Deckly SaaS',
+          shortSummary: 'Collaborative presentation workflow SaaS for remote teams',
+          category: 'software',
+          stage: 'mvp_testing',
+        },
+        pool,
+      );
+      expect(saasRes.projectGroup).toBe('it');
+      expect(saasRes.recommended[0].slug).toBe('canva');
+    });
+
+    it('exposes get_matched_benchmarks, enriched get_scorecard, and snapshot context to Agentic AI safely', async () => {
+      const wsId = new Types.ObjectId();
+      const scorecard = createDefaultScorecardMap();
+      const customBench = {
+        id: 'custom_bakery',
+        name: 'Neighborhood Bakehouse',
+        categoryTag: 'Retail & F&B',
+        totalPercent: 80,
+        dims: { problem: 20, market: 20, readiness: 12, monetization: 16, founder: 12 },
+        notes: 'Morning walk-in pre-orders',
+      };
+      const projectDoc = {
+        _id: wsId,
+        title: 'WarmCrumb Bakery',
+        shortSummary: 'Artisan sourdough near campus',
+        category: 'retail',
+        stage: 'solution_validation',
+        scorecard,
+        customBenchmarks: [customBench],
+      };
+
+      const projectsService: any = {
+        verifyProjectOwnership: jest.fn().mockImplementation((_pid: string, uid: string) => {
+          if (uid !== ownerId) throw new ForbiddenException('Denied');
+          return Promise.resolve(projectDoc);
+        }),
+        getProjectDetails: jest.fn().mockResolvedValue({
+          project: projectDoc,
+          brief: {
+            problemStatement: 'Fresh bread runs out before 9am',
+            targetAudience: 'Daily commuters',
+            valueProposition: 'Warm pre-ordered loaves',
+          },
+        }),
+      };
+
+      const matchedResult = {
+        projectGroup: 'non_it',
+        inferredSectors: ['Retail & F&B'],
+        totalAvailable: 2,
+        itCount: 0,
+        nonItCount: 2,
+        recommended: [
+          {
+            id: 'chipotle',
+            slug: 'chipotle',
+            name: 'Chipotle (1993)',
+            group: 'non_it',
+            categoryTag: 'Retail & F&B',
+            totalPercent: 91,
+            matchScore: 86,
+            matchReasons: ['Matches Non-IT / real-world venture model', 'Same sector: Retail & F&B'],
+            notes: '1,000+ burritos/day near university',
+            dims: { problem: 21, market: 23, readiness: 14, monetization: 19, founder: 14 },
+          },
+        ],
+        allRanked: [
+          {
+            id: 'chipotle',
+            slug: 'chipotle',
+            name: 'Chipotle (1993)',
+            group: 'non_it',
+            categoryTag: 'Retail & F&B',
+            totalPercent: 91,
+            matchScore: 86,
+            matchReasons: ['Same sector: Retail & F&B'],
+            notes: '1,000+ burritos/day near university',
+            dims: { problem: 21, market: 23, readiness: 14, monetization: 19, founder: 14 },
+          },
+          {
+            id: 'aravind',
+            slug: 'aravind',
+            name: 'Aravind Eye Care (1976)',
+            group: 'non_it',
+            categoryTag: 'Healthcare & Wellness',
+            totalPercent: 93,
+            matchScore: 60,
+            matchReasons: ['Matches Non-IT'],
+            notes: '11-bed eye clinic',
+            dims: { problem: 24, market: 24, readiness: 14, monetization: 17, founder: 14 },
+          },
+        ],
+      };
+      const methodologyService: any = {
+        getMatchedBenchmarksForProject: jest.fn().mockResolvedValue(matchedResult),
+      };
+      const hypothesisModel: any = {
+        find: jest.fn().mockReturnValue({
+          sort: jest.fn().mockReturnValue({
+            limit: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+          }),
+        }),
+      };
+      const evidenceModel: any = {
+        countDocuments: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(0) }),
+      };
+
+      const tools = new CoachToolsService(
+        projectsService,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        hypothesisModel,
+        evidenceModel,
+        methodologyService,
+      );
+
+      const ctx: CoachToolContext = {
+        userId: ownerId,
+        threadId: 't1',
+        defaultProjectId: wsId.toString(),
+        founderMessages: ['Checking benchmarks'],
+        proposals: [],
+        templates: [],
+        storyMode: false,
+        ideaDraft: null,
+        ideaDraftChanged: false,
+      };
+
+      const declNames = tools.declarations(ctx).map((d) => d.name);
+      expect(declNames).toContain('get_matched_benchmarks');
+
+      const matchedCall = await tools.execute('get_matched_benchmarks', {}, ctx);
+      expect(matchedCall.trace.ok).toBe(true);
+      expect((matchedCall.response.benchmarks as any[])[0].slug).toBe('chipotle');
+      expect((matchedCall.response.benchmarks as any[])[0].gapsVsIdea).toHaveProperty('problem');
+      expect((matchedCall.response.customBenchmarks as any[])[0].name).toBe('Neighborhood Bakehouse');
+
+      const filteredCall = await tools.execute(
+        'get_matched_benchmarks',
+        { query: 'aravind' },
+        ctx,
+      );
+      expect((filteredCall.response.benchmarks as any[]).map((b) => b.slug)).toEqual(['aravind']);
+
+      const scorecardCall = await tools.execute('get_scorecard', {}, ctx);
+      expect((scorecardCall.response.topMatchedBenchmark as any).name).toBe('Chipotle (1993)');
+      expect(scorecardCall.response.customBenchmarkCount).toBe(1);
+
+      const snap = await tools.buildWorkspaceSnapshot(wsId.toString(), ownerId);
+      expect(snap?.text).toContain('Closest matched benchmark: "Chipotle (1993)"');
+      expect(snap?.text).toContain('Founder custom comparisons: Neighborhood Bakehouse (80%)');
+
+      const unauthorized = await tools.execute(
+        'get_matched_benchmarks',
+        {},
+        { ...ctx, userId: otherUserId },
+      );
+      expect(unauthorized.trace.ok).toBe(false);
+    });
+
+    it('keeps Non-IT benchmarks untouched during IT Replace import and supports version restore', async () => {
+      let presetStore: any[] = [
+        {
+          slug: 'airbnb',
+          name: 'Airbnb (2008)',
+          group: 'it',
+          categoryTag: 'Marketplace',
+          notes: 'Airbed guests',
+          sources: [],
+          dims: { problem: 24, market: 24, readiness: 14, monetization: 18, founder: 14 },
+          totalPercent: 94,
+          isDefault: true,
+          sortOrder: 1,
+          isActive: true,
+        },
+        {
+          slug: 'starbucks_early',
+          name: 'Starbucks (Pike Place)',
+          group: 'non_it',
+          categoryTag: 'Retail & F&B',
+          notes: 'High repeat traffic',
+          sources: [],
+          dims: { problem: 23, market: 23, readiness: 13, monetization: 18, founder: 14 },
+          totalPercent: 91,
+          isDefault: true,
+          sortOrder: 1,
+          isActive: true,
+        },
+      ];
+      const versionStore: any[] = [];
+
+      const matchFilter = (doc: any, filter: Record<string, any> = {}) =>
+        Object.entries(filter).every(([k, v]) => {
+          if (v && typeof v === 'object' && '$ne' in v) return doc[k] !== v.$ne;
+          return doc[k] === v;
+        });
+
+      const benchmarkModel: any = {
+        countDocuments: jest.fn(() => ({
+          exec: jest.fn(async () => presetStore.length),
+        })),
+        find: jest.fn((filter: any = {}) => {
+          const rows = presetStore.filter((d) => matchFilter(d, filter));
+          const chain: any = {
+            select: () => chain,
+            sort: () => chain,
+            lean: () => chain,
+            exec: jest.fn(async () => rows.map((r) => ({ ...r }))),
+          };
+          return chain;
+        }),
+        findOne: jest.fn((filter: any = {}) => {
+          const doc = presetStore.find((d) => matchFilter(d, filter)) || null;
+          if (doc) doc.save = jest.fn(async () => doc);
+          const chain: any = {
+            sort: () => chain,
+            exec: jest.fn(async () => doc),
+          };
+          return chain;
+        }),
+        exists: jest.fn((filter: any = {}) => ({
+          exec: jest.fn(async () => presetStore.some((d) => matchFilter(d, filter))),
+        })),
+        deleteMany: jest.fn((filter: any = {}) => ({
+          exec: jest.fn(async () => {
+            presetStore = presetStore.filter((d) => !matchFilter(d, filter));
+          }),
+        })),
+        insertMany: jest.fn(async (items: any[]) => {
+          presetStore.push(...items.map((i) => ({ ...i })));
+        }),
+      };
+
+      const versionModel: any = {
+        countDocuments: jest.fn(() => ({
+          exec: jest.fn(async () => versionStore.length),
+        })),
+        create: jest.fn(async (doc: any) => {
+          const saved = { ...doc, createdAt: new Date() };
+          versionStore.push(saved);
+          return saved;
+        }),
+        findOne: jest.fn((filter?: any) => {
+          const match = filter
+            ? versionStore.find((v) => v.versionNumber === filter.versionNumber) || null
+            : [...versionStore].sort((a, b) => b.versionNumber - a.versionNumber)[0] || null;
+          const chain: any = {
+            sort: () => chain,
+            select: () => chain,
+            lean: () => chain,
+            exec: jest.fn(async () => (match ? { ...match } : null)),
+          };
+          return chain;
+        }),
+        updateMany: jest.fn((_filter: any, update: any) => ({
+          exec: jest.fn(async () => {
+            if (update?.$set?.isActive === false) {
+              versionStore.forEach((v) => {
+                v.isActive = false;
+              });
+            }
+          }),
+        })),
+        find: jest.fn(() => {
+          const chain: any = {
+            sort: () => ({
+              select: () => ({
+                lean: () => ({
+                  exec: jest.fn(async () =>
+                    [...versionStore].sort((a, b) => b.versionNumber - a.versionNumber),
+                  ),
+                }),
+              }),
+            }),
+          };
+          return chain;
+        }),
+      };
+
+      const service = new MethodologyService(
+        { countDocuments: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(1) }) } as any,
+        {} as any,
+        { countDocuments: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(1) }) } as any,
+        {} as any,
+        {} as any,
+        benchmarkModel,
+        versionModel,
+      );
+
+      const imported = await service.importBenchmarks(
+        {
+          targetGroup: 'it',
+          mode: 'replace',
+          benchmarks: [
+            {
+              name: 'Linear (2019)',
+              group: 'it',
+              categoryTag: 'B2B SaaS & Productivity',
+              dims: { problem: 23, market: 21, readiness: 13, monetization: 17, founder: 15 },
+              notes: 'Invite-only waitlist with engineering teams',
+            },
+          ],
+        },
+        { email: 'admin@ideaevidence.com', name: 'Admin' },
+      );
+
+      expect(imported.nonItCount).toBe(1);
+      expect(imported.itCount).toBe(1);
+      expect(presetStore.some((b) => b.slug === 'starbucks_early')).toBe(true);
+      expect(presetStore.some((b) => b.name === 'Linear (2019)')).toBe(true);
+      expect(presetStore.some((b) => b.slug === 'airbnb')).toBe(false);
+      expect(imported.version.versionNumber).toBe(2);
+
+      const restored = await service.restoreBenchmarkVersion(1, {
+        email: 'admin@ideaevidence.com',
+        name: 'Admin',
+      });
+      expect(restored.version.versionNumber).toBe(3);
+      expect(presetStore.some((b) => b.slug === 'airbnb')).toBe(true);
+      expect(presetStore.some((b) => b.slug === 'starbucks_early')).toBe(true);
     });
   });
 });

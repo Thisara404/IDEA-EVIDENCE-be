@@ -18,3 +18,4 @@ export * from './survey-tree-version.schema';
 export * from './email-notification-log.schema';
 export * from './chat-thread.schema';
 export * from './benchmark-preset.schema';
+export * from './benchmark-version.schema';

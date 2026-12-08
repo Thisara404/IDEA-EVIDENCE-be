@@ -49,34 +49,97 @@ export class MethodologyController {
 
   @UseGuards(AdminGuard)
   @Get('methodology/benchmarks/export')
-  exportBenchmarks() {
-    return this.methodologyService.exportBenchmarks();
+  exportBenchmarks(@Query('group') group?: 'it' | 'non_it') {
+    return this.methodologyService.exportBenchmarks(group);
   }
 
   @UseGuards(AdminGuard)
   @Post('methodology/benchmarks/import')
   importBenchmarks(
-    @Body() body: { benchmarks: any[]; mode?: 'merge' | 'replace' },
+    @Body()
+    body: {
+      benchmarks: any[];
+      mode?: 'merge' | 'replace';
+      targetGroup?: 'auto' | 'it' | 'non_it';
+      summary?: string;
+    },
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.methodologyService.importBenchmarks(body);
+    return this.methodologyService.importBenchmarks(body, {
+      email: user?.email,
+      name: user?.name,
+    });
   }
 
   @UseGuards(AdminGuard)
   @Post('methodology/benchmarks/reset')
-  resetDefaultBenchmarks() {
-    return this.methodologyService.resetDefaultBenchmarks();
+  resetDefaultBenchmarks(
+    @Body() body: { group?: 'all' | 'it' | 'non_it' } | undefined,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.methodologyService.resetDefaultBenchmarks(body?.group || 'all', {
+      email: user?.email,
+      name: user?.name,
+    });
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('methodology/benchmarks/versions')
+  listBenchmarkVersions() {
+    return this.methodologyService.listBenchmarkVersions();
+  }
+
+  @UseGuards(AdminGuard)
+  @Get('methodology/benchmarks/versions/:versionNumber')
+  getBenchmarkVersion(@Param('versionNumber') versionNumber: string) {
+    return this.methodologyService.getBenchmarkVersion(Number(versionNumber));
+  }
+
+  @UseGuards(AdminGuard)
+  @Post('methodology/benchmarks/versions/:versionNumber/restore')
+  restoreBenchmarkVersion(
+    @Param('versionNumber') versionNumber: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.methodologyService.restoreBenchmarkVersion(
+      Number(versionNumber),
+      { email: user?.email, name: user?.name },
+    );
   }
 
   @UseGuards(AdminGuard)
   @Patch('methodology/benchmarks/:slug/default')
-  setDefaultBenchmark(@Param('slug') slug: string) {
-    return this.methodologyService.setDefaultBenchmark(slug);
+  setDefaultBenchmark(
+    @Param('slug') slug: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.methodologyService.setDefaultBenchmark(slug, {
+      email: user?.email,
+      name: user?.name,
+    });
   }
 
   @UseGuards(AdminGuard)
   @Delete('methodology/benchmarks/:slug')
-  deleteBenchmark(@Param('slug') slug: string) {
-    return this.methodologyService.deleteBenchmark(slug);
+  deleteBenchmark(
+    @Param('slug') slug: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.methodologyService.deleteBenchmark(slug, {
+      email: user?.email,
+      name: user?.name,
+    });
+  }
+
+  @Get('projects/:projectId/benchmarks/matched')
+  getMatchedBenchmarks(
+    @CurrentUser() user: RequestUser,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.methodologyService.getMatchedBenchmarksForProject(
+      projectId,
+      user.userId,
+    );
   }
 
   @Get('projects/:projectId/recommendations')

@@ -11,6 +11,10 @@ import {
   BenchmarkDimsMap,
   BenchmarkPreset,
   BenchmarkPresetDocument,
+  BenchmarkVersion,
+  BenchmarkVersionChangeType,
+  BenchmarkVersionDocument,
+  BenchmarkVersionScope,
   ExperimentTemplate,
   ExperimentTemplateDocument,
   Framework,
@@ -21,6 +25,10 @@ import {
   HypothesisDocument,
 } from '../../schemas';
 import { ProjectsService } from '../projects/projects.service';
+import {
+  FormattedBenchmark,
+  rankBenchmarksForIdea,
+} from './benchmark-matcher';
 import {
   INITIAL_EXPERIMENT_TEMPLATES,
   INITIAL_FRAMEWORKS,
@@ -134,6 +142,9 @@ export class MethodologyService implements OnModuleInit {
     @Optional()
     @InjectModel(BenchmarkPreset.name)
     private readonly benchmarkModel?: Model<BenchmarkPresetDocument>,
+    @Optional()
+    @InjectModel(BenchmarkVersion.name)
+    private readonly benchmarkVersionModel?: Model<BenchmarkVersionDocument>,
   ) {}
 
   async onModuleInit() {
@@ -457,7 +468,7 @@ export class MethodologyService implements OnModuleInit {
     };
   }
 
-  private formatBenchmarkDoc(doc: any) {
+  private formatBenchmarkDoc(doc: any): FormattedBenchmark {
     return {
       id: doc.slug,
       slug: doc.slug,
@@ -474,7 +485,161 @@ export class MethodologyService implements OnModuleInit {
     };
   }
 
-  async listBenchmarks(group?: 'it' | 'non_it') {
+  private stripIdForSnapshot(list: FormattedBenchmark[]) {
+    return list.map(({ id: _id, ...rest }) => rest);
+  }
+
+  private serializeBenchmarkForDiff(item: FormattedBenchmark) {
+    return JSON.stringify({
+      name: item.name,
+      group: item.group,
+      categoryTag: item.categoryTag || '',
+      notes: item.notes || '',
+      sources: item.sources || [],
+      dims: item.dims,
+      isDefault: Boolean(item.isDefault),
+      isActive: item.isActive !== false,
+    });
+  }
+
+  private computeBenchmarkDiff(
+    prevList: FormattedBenchmark[],
+    nextList: FormattedBenchmark[],
+  ) {
+    const prevMap = new Map(prevList.map((b) => [b.slug, b]));
+    const nextMap = new Map(nextList.map((b) => [b.slug, b]));
+    const added: string[] = [];
+    const modified: string[] = [];
+    const removed: string[] = [];
+
+    for (const [slug, nextItem] of nextMap.entries()) {
+      const prevItem = prevMap.get(slug);
+      if (!prevItem) {
+        added.push(nextItem.name);
+      } else if (
+        this.serializeBenchmarkForDiff(prevItem) !==
+        this.serializeBenchmarkForDiff(nextItem)
+      ) {
+        modified.push(nextItem.name);
+      }
+    }
+    for (const [slug, prevItem] of prevMap.entries()) {
+      if (!nextMap.has(slug)) {
+        removed.push(prevItem.name);
+      }
+    }
+    return { added, modified, removed };
+  }
+
+  private async ensureInitialBenchmarkVersionSeeded(
+    baselineList?: FormattedBenchmark[],
+  ) {
+    if (!this.benchmarkVersionModel) return;
+    const count = await this.benchmarkVersionModel.countDocuments().exec();
+    if (count > 0) return;
+
+    const current = baselineList || (await this.listBenchmarks());
+    const itCount = current.filter((b) => b.group === 'it').length;
+    const nonItCount = current.filter((b) => b.group === 'non_it').length;
+
+    await this.benchmarkVersionModel.create({
+      versionNumber: 1,
+      versionTag: 'v1',
+      changeType: 'seed',
+      scope: 'all',
+      summary: `Initial benchmark baseline (${itCount} IT, ${nonItCount} Non-IT)`,
+      diff: {
+        added: current.map((b) => b.name),
+        modified: [],
+        removed: [],
+      },
+      itCount,
+      nonItCount,
+      totalCount: current.length,
+      benchmarks: this.stripIdForSnapshot(current),
+      createdByEmail: 'system',
+      createdByName: 'System',
+      isActive: true,
+    });
+  }
+
+  private async recordBenchmarkVersion(params: {
+    changeType: BenchmarkVersionChangeType;
+    scope: BenchmarkVersionScope;
+    summary: string;
+    prevList: FormattedBenchmark[];
+    nextList: FormattedBenchmark[];
+    actor?: { email?: string; name?: string };
+  }) {
+    const itCount = params.nextList.filter((b) => b.group === 'it').length;
+    const nonItCount = params.nextList.filter((b) => b.group === 'non_it').length;
+    const diff = this.computeBenchmarkDiff(params.prevList, params.nextList);
+
+    if (!this.benchmarkVersionModel) {
+      return {
+        versionNumber: 1,
+        versionTag: 'v1',
+        changeType: params.changeType,
+        scope: params.scope,
+        summary: params.summary,
+        diff,
+        itCount,
+        nonItCount,
+        totalCount: params.nextList.length,
+        isActive: true,
+      };
+    }
+
+    await this.ensureInitialBenchmarkVersionSeeded(params.prevList);
+
+    const latest = await this.benchmarkVersionModel
+      .findOne()
+      .sort({ versionNumber: -1 })
+      .select('versionNumber')
+      .lean()
+      .exec();
+
+    const nextNum = (latest?.versionNumber || 0) + 1;
+    const versionTag = `v${nextNum}`;
+
+    await this.benchmarkVersionModel
+      .updateMany({}, { $set: { isActive: false } })
+      .exec();
+
+    const created = await this.benchmarkVersionModel.create({
+      versionNumber: nextNum,
+      versionTag,
+      changeType: params.changeType,
+      scope: params.scope,
+      summary: params.summary,
+      diff,
+      itCount,
+      nonItCount,
+      totalCount: params.nextList.length,
+      benchmarks: this.stripIdForSnapshot(params.nextList),
+      createdByEmail: params.actor?.email || 'admin',
+      createdByName: params.actor?.name || 'Admin',
+      isActive: true,
+    });
+
+    return {
+      versionNumber: created.versionNumber,
+      versionTag: created.versionTag,
+      changeType: created.changeType,
+      scope: created.scope,
+      summary: created.summary,
+      diff: created.diff,
+      itCount: created.itCount,
+      nonItCount: created.nonItCount,
+      totalCount: created.totalCount,
+      createdByEmail: created.createdByEmail,
+      createdByName: created.createdByName,
+      createdAt: (created as any).createdAt,
+      isActive: true,
+    };
+  }
+
+  async listBenchmarks(group?: 'it' | 'non_it'): Promise<FormattedBenchmark[]> {
     await this.ensureBenchmarksSeeded();
     if (!this.benchmarkModel) {
       const list = group
@@ -494,20 +659,28 @@ export class MethodologyService implements OnModuleInit {
     return docs.map((d) => this.formatBenchmarkDoc(d));
   }
 
-  async exportBenchmarks() {
-    const benchmarks = await this.listBenchmarks();
+  async exportBenchmarks(group?: 'it' | 'non_it') {
+    const validGroup =
+      group === 'it' || group === 'non_it' ? group : undefined;
+    const benchmarks = await this.listBenchmarks(validGroup);
     return {
-      schemaVersion: '1.0',
+      schemaVersion: '1.1',
+      scope: validGroup || 'all',
       exportedAt: new Date().toISOString(),
       count: benchmarks.length,
-      benchmarks: benchmarks.map(({ id: _id, ...rest }) => rest),
+      benchmarks: this.stripIdForSnapshot(benchmarks),
     };
   }
 
-  async importBenchmarks(payload: {
-    benchmarks: any[];
-    mode?: 'merge' | 'replace';
-  }) {
+  async importBenchmarks(
+    payload: {
+      benchmarks: any[];
+      mode?: 'merge' | 'replace';
+      targetGroup?: 'auto' | 'it' | 'non_it';
+      summary?: string;
+    },
+    actor?: { email?: string; name?: string },
+  ) {
     if (!this.benchmarkModel) {
       throw new BadRequestException('Benchmark store unavailable');
     }
@@ -519,18 +692,45 @@ export class MethodologyService implements OnModuleInit {
 
     const mode: 'merge' | 'replace' =
       payload.mode === 'replace' ? 'replace' : 'merge';
+    const targetGroup: 'auto' | 'it' | 'non_it' =
+      payload.targetGroup === 'it' || payload.targetGroup === 'non_it'
+        ? payload.targetGroup
+        : 'auto';
 
-    const sanitized = payload.benchmarks.map((item, idx) =>
-      this.sanitizeBenchmarkItem(item, idx),
-    );
+    await this.ensureBenchmarksSeeded();
+    const prevList = await this.listBenchmarks();
 
-    // Ensure unique slugs in batch
+    const sanitized = payload.benchmarks.map((item, idx) => {
+      const clean = this.sanitizeBenchmarkItem(item, idx);
+      if (targetGroup === 'it' || targetGroup === 'non_it') {
+        return { ...clean, group: targetGroup };
+      }
+      return clean;
+    });
+
+    // Avoid cross-group slug collisions when importing into a single group
+    const otherGroupSlugs = new Set<string>();
+    if (targetGroup === 'it' || targetGroup === 'non_it') {
+      const otherDocs = await this.benchmarkModel
+        .find({ group: { $ne: targetGroup } })
+        .select('slug')
+        .lean()
+        .exec();
+      for (const d of otherDocs) {
+        if (d.slug) otherGroupSlugs.add(d.slug);
+      }
+    }
+
+    // Ensure unique slugs within batch and against preserved group
     const seen = new Set<string>();
     const uniqueBatch = sanitized.map((item) => {
       let candidate = item.slug;
+      if (otherGroupSlugs.has(candidate)) {
+        candidate = `${candidate.slice(0, 40)}_${targetGroup}`;
+      }
       let suffix = 2;
-      while (seen.has(candidate)) {
-        candidate = `${item.slug}_${suffix}`;
+      while (seen.has(candidate) || otherGroupSlugs.has(candidate)) {
+        candidate = `${item.slug.slice(0, 42)}_${suffix}`;
         suffix += 1;
       }
       seen.add(candidate);
@@ -538,10 +738,13 @@ export class MethodologyService implements OnModuleInit {
     });
 
     if (mode === 'replace') {
-      await this.benchmarkModel.deleteMany({}).exec();
+      if (targetGroup === 'it' || targetGroup === 'non_it') {
+        await this.benchmarkModel.deleteMany({ group: targetGroup }).exec();
+      } else {
+        await this.benchmarkModel.deleteMany({}).exec();
+      }
       await this.benchmarkModel.insertMany(uniqueBatch);
     } else {
-      await this.ensureBenchmarksSeeded();
       for (const item of uniqueBatch) {
         if (item.isDefault) {
           await this.benchmarkModel
@@ -579,18 +782,44 @@ export class MethodologyService implements OnModuleInit {
     }
 
     const benchmarks = await this.listBenchmarks();
+    const itCount = benchmarks.filter((b) => b.group === 'it').length;
+    const nonItCount = benchmarks.filter((b) => b.group === 'non_it').length;
+    const scopeLabel =
+      targetGroup === 'it'
+        ? 'IT'
+        : targetGroup === 'non_it'
+          ? 'Non-IT'
+          : 'mixed';
+    const defaultSummary = `${mode === 'replace' ? 'Replaced' : 'Merged'} ${uniqueBatch.length} ${scopeLabel} benchmark(s)`;
+    const version = await this.recordBenchmarkVersion({
+      changeType: 'json_import',
+      scope: targetGroup === 'auto' ? 'all' : targetGroup,
+      summary: (payload.summary || '').trim() || defaultSummary,
+      prevList,
+      nextList: benchmarks,
+      actor,
+    });
+
     return {
       mode,
+      targetGroup,
       importedCount: uniqueBatch.length,
       totalCount: benchmarks.length,
+      itCount,
+      nonItCount,
+      version,
       benchmarks,
     };
   }
 
-  async setDefaultBenchmark(slug: string) {
+  async setDefaultBenchmark(
+    slug: string,
+    actor?: { email?: string; name?: string },
+  ) {
     if (!this.benchmarkModel) {
       throw new BadRequestException('Benchmark store unavailable');
     }
+    const prevList = await this.listBenchmarks();
     const target = await this.benchmarkModel.findOne({ slug }).exec();
     if (!target) {
       throw new NotFoundException(`Benchmark "${slug}" not found`);
@@ -603,19 +832,38 @@ export class MethodologyService implements OnModuleInit {
       .exec();
     target.isDefault = true;
     await target.save();
-    return this.formatBenchmarkDoc(target);
+
+    const nextList = await this.listBenchmarks();
+    const version = await this.recordBenchmarkVersion({
+      changeType: 'set_default',
+      scope: target.group,
+      summary: `Set "${target.name}" as default ${target.group === 'it' ? 'IT' : 'Non-IT'} benchmark`,
+      prevList,
+      nextList,
+      actor,
+    });
+
+    return {
+      ...this.formatBenchmarkDoc(target),
+      version,
+    };
   }
 
-  async deleteBenchmark(slug: string) {
+  async deleteBenchmark(
+    slug: string,
+    actor?: { email?: string; name?: string },
+  ) {
     if (!this.benchmarkModel) {
       throw new BadRequestException('Benchmark store unavailable');
     }
+    const prevList = await this.listBenchmarks();
     const target = await this.benchmarkModel.findOne({ slug }).exec();
     if (!target) {
       throw new NotFoundException(`Benchmark "${slug}" not found`);
     }
     const wasDefault = Boolean(target.isDefault);
     const grp = target.group;
+    const deletedName = target.name;
     await this.benchmarkModel.deleteOne({ _id: target._id }).exec();
 
     if (wasDefault) {
@@ -628,19 +876,188 @@ export class MethodologyService implements OnModuleInit {
         await next.save();
       }
     }
-    return { deleted: slug };
+
+    const nextList = await this.listBenchmarks();
+    const version = await this.recordBenchmarkVersion({
+      changeType: 'benchmark_delete',
+      scope: grp,
+      summary: `Deleted benchmark "${deletedName}"`,
+      prevList,
+      nextList,
+      actor,
+    });
+
+    return { deleted: slug, version };
   }
 
-  async resetDefaultBenchmarks() {
+  async resetDefaultBenchmarks(
+    group: 'all' | 'it' | 'non_it' = 'all',
+    actor?: { email?: string; name?: string },
+  ) {
     if (!this.benchmarkModel) {
       throw new BadRequestException('Benchmark store unavailable');
     }
-    await this.benchmarkModel.deleteMany({}).exec();
-    await this.benchmarkModel.insertMany(DEFAULT_BENCHMARK_PRESETS);
+    const scope: BenchmarkVersionScope =
+      group === 'it' || group === 'non_it' ? group : 'all';
+    const prevList = await this.listBenchmarks();
+
+    if (scope === 'it' || scope === 'non_it') {
+      await this.benchmarkModel.deleteMany({ group: scope }).exec();
+      await this.benchmarkModel.insertMany(
+        DEFAULT_BENCHMARK_PRESETS.filter((b) => b.group === scope),
+      );
+    } else {
+      await this.benchmarkModel.deleteMany({}).exec();
+      await this.benchmarkModel.insertMany(DEFAULT_BENCHMARK_PRESETS);
+    }
+
     const benchmarks = await this.listBenchmarks();
+    const version = await this.recordBenchmarkVersion({
+      changeType: 'reset_defaults',
+      scope,
+      summary:
+        scope === 'all'
+          ? 'Reset all benchmarks to built-in defaults (3 IT, 3 Non-IT)'
+          : `Reset ${scope === 'it' ? 'IT' : 'Non-IT'} benchmarks to built-in defaults`,
+      prevList,
+      nextList: benchmarks,
+      actor,
+    });
+
     return {
+      scope,
       resetCount: benchmarks.length,
+      version,
       benchmarks,
     };
+  }
+
+  async listBenchmarkVersions() {
+    await this.ensureBenchmarksSeeded();
+    if (!this.benchmarkVersionModel) {
+      return {
+        activeVersion: {
+          versionNumber: 1,
+          versionTag: 'v1',
+          summary: 'Initial benchmark baseline',
+        },
+        totalVersions: 1,
+        versions: [],
+      };
+    }
+
+    await this.ensureInitialBenchmarkVersionSeeded();
+
+    const docs = await this.benchmarkVersionModel
+      .find()
+      .sort({ versionNumber: -1 })
+      .select(
+        'versionNumber versionTag changeType scope summary diff itCount nonItCount totalCount createdByEmail createdByName isActive createdAt',
+      )
+      .lean()
+      .exec();
+
+    const active = docs.find((d) => d.isActive) || docs[0] || null;
+    return {
+      activeVersion: active,
+      totalVersions: docs.length,
+      versions: docs,
+    };
+  }
+
+  async getBenchmarkVersion(versionNumber: number) {
+    if (!this.benchmarkVersionModel) {
+      throw new BadRequestException('Benchmark version store unavailable');
+    }
+    const doc = await this.benchmarkVersionModel
+      .findOne({ versionNumber })
+      .lean()
+      .exec();
+    if (!doc) {
+      throw new NotFoundException(
+        `Benchmark version v${versionNumber} not found`,
+      );
+    }
+    return doc;
+  }
+
+  async restoreBenchmarkVersion(
+    versionNumber: number,
+    actor?: { email?: string; name?: string },
+  ) {
+    if (!this.benchmarkModel || !this.benchmarkVersionModel) {
+      throw new BadRequestException('Benchmark version store unavailable');
+    }
+
+    const target = await this.benchmarkVersionModel
+      .findOne({ versionNumber })
+      .lean()
+      .exec();
+    if (!target || !Array.isArray(target.benchmarks)) {
+      throw new NotFoundException(
+        `Benchmark version v${versionNumber} not found`,
+      );
+    }
+
+    const prevList = await this.listBenchmarks();
+    const restoredItems = target.benchmarks.map((item: any, idx: number) =>
+      this.sanitizeBenchmarkItem(item, idx),
+    );
+
+    await this.benchmarkModel.deleteMany({}).exec();
+    if (restoredItems.length > 0) {
+      await this.benchmarkModel.insertMany(restoredItems);
+    }
+
+    // Ensure at least one default per present group
+    for (const grp of ['it', 'non_it'] as const) {
+      const hasDefault = await this.benchmarkModel
+        .exists({ group: grp, isActive: true, isDefault: true })
+        .exec();
+      if (!hasDefault) {
+        const firstInGrp = await this.benchmarkModel
+          .findOne({ group: grp, isActive: true })
+          .sort({ sortOrder: 1, name: 1 })
+          .exec();
+        if (firstInGrp) {
+          firstInGrp.isDefault = true;
+          await firstInGrp.save();
+        }
+      }
+    }
+
+    const benchmarks = await this.listBenchmarks();
+    const version = await this.recordBenchmarkVersion({
+      changeType: 'version_restore',
+      scope: 'all',
+      summary: `Restored benchmark snapshot from ${target.versionTag}`,
+      prevList,
+      nextList: benchmarks,
+      actor,
+    });
+
+    return {
+      restoredFrom: versionNumber,
+      version,
+      benchmarks,
+    };
+  }
+
+  async getMatchedBenchmarksForProject(projectId: string, userId: string) {
+    const { project, brief } = await this.projectsService.getProjectDetails(
+      projectId,
+      userId,
+    );
+    const benchmarks = await this.listBenchmarks();
+    return rankBenchmarksForIdea(
+      {
+        title: project.title,
+        shortSummary: project.shortSummary,
+        category: project.category,
+        stage: project.stage,
+        brief,
+      },
+      benchmarks,
+    );
   }
 }

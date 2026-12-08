@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { randomBytes } from 'crypto';
@@ -26,6 +27,8 @@ import { DecisionsService } from '../../decisions/decisions.service';
 import { EvidenceService } from '../../evidence/evidence.service';
 import { ExperimentsService } from '../../experiments/experiments.service';
 import { HypothesesService } from '../../hypotheses/hypotheses.service';
+import { rankBenchmarksForIdea } from '../../methodology/benchmark-matcher';
+import { MethodologyService } from '../../methodology/methodology.service';
 import { ProjectsService } from '../../projects/projects.service';
 import {
   computeProjectScorecard,
@@ -178,6 +181,8 @@ export class CoachToolsService {
     private readonly hypothesisModel: Model<HypothesisDocument>,
     @InjectModel(Evidence.name)
     private readonly evidenceModel: Model<EvidenceDocument>,
+    @Optional()
+    private readonly methodologyService?: MethodologyService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -261,10 +266,26 @@ export class CoachToolsService {
       {
         name: 'get_scorecard',
         description:
-          'Get the IdeaEvidence Framework scorecard: 5 dimensions, 20 parameters with score/max and verified flag, total and verified percent, verdict, weakest dimension and highest-upside parameter.',
+          'Get the IdeaEvidence Framework scorecard: 5 dimensions, 20 parameters with score/max and verified flag, total and verified percent, verdict, weakest dimension, highest-upside parameter, and closest matched benchmark.',
         parameters: {
           type: 'object',
           properties: { projectId: projectIdParam },
+        },
+      },
+      {
+        name: 'get_matched_benchmarks',
+        description:
+          'Get auto-matched early-stage IT or Non-IT peer benchmarks ranked for this workspace idea (plus any custom comparisons the founder added), with dimension scores, dimension gaps vs this idea, match reasons, and early-stage proof notes. Optionally filter by keyword or sector with query.',
+        parameters: {
+          type: 'object',
+          properties: {
+            projectId: projectIdParam,
+            query: {
+              type: 'string',
+              description:
+                'Optional company name, sector, or keyword to search across all platform benchmarks.',
+            },
+          },
         },
       },
       {
@@ -547,6 +568,8 @@ ${clarityRubricText()}`,
         return this.listEvidence(args, ctx);
       case 'get_scorecard':
         return this.getScorecard(args, ctx);
+      case 'get_matched_benchmarks':
+        return this.getMatchedBenchmarks(args, ctx);
       case 'evaluate_hypothesis':
         return this.evaluateHypothesis(args, ctx);
       case 'propose_hypothesis':
@@ -810,6 +833,35 @@ ${clarityRubricText()}`,
     const verifiedEvidenceRecords = await this.evidenceModel
       .countDocuments({ projectId: project._id, isVerifiedEvidence: true })
       .exec();
+
+    let topMatchedBenchmark: Record<string, unknown> | null = null;
+    if (this.methodologyService) {
+      try {
+        const matched = await this.methodologyService.getMatchedBenchmarksForProject(
+          projectId,
+          ctx.userId,
+        );
+        const top = matched?.recommended?.[0];
+        if (top) {
+          topMatchedBenchmark = {
+            name: top.name,
+            group: top.group,
+            categoryTag: top.categoryTag,
+            totalPercent: top.totalPercent,
+            matchScore: top.matchScore,
+            matchReasons: top.matchReasons,
+            dims: top.dims,
+          };
+        }
+      } catch {
+        // optional enrichment; scorecard remains valid without benchmarks
+      }
+    }
+
+    const customBenchmarkCount = Array.isArray((project as any).customBenchmarks)
+      ? (project as any).customBenchmarks.length
+      : 0;
+
     return {
       response: {
         totalPercent: computed.totalPercent,
@@ -833,9 +885,102 @@ ${clarityRubricText()}`,
         })),
         weakestDimension: computed.weakestDim?.key,
         highestUpside: computed.bestBooster,
+        topMatchedBenchmark,
+        customBenchmarkCount,
         note: 'Scores are the founder\'s IdeaEvidence Framework self-assessment and start from template defaults. A "verified" flag is set by the founder or by logging verified evidence; only evidence records count as proof.',
       },
       summary: `scorecard ${computed.totalPercent}% (${computed.verifiedPercent}% verified)`,
+    };
+  }
+
+  private async getMatchedBenchmarks(
+    args: Record<string, unknown>,
+    ctx: CoachToolContext,
+  ) {
+    const projectId = this.resolveProjectId(args, ctx);
+    const project = await this.projectsService.verifyProjectOwnership(
+      projectId,
+      ctx.userId,
+    );
+    const computed = computeProjectScorecard(project.scorecard);
+    const ideaDims = Object.fromEntries(
+      computed.dimensions.map((d) => [d.key, d.score]),
+    ) as Record<string, number>;
+
+    const mapGaps = (benchDims: Record<string, number> = {}) => ({
+      problem: (ideaDims.problem ?? 0) - (Number(benchDims.problem) || 0),
+      market: (ideaDims.market ?? 0) - (Number(benchDims.market) || 0),
+      readiness: (ideaDims.readiness ?? 0) - (Number(benchDims.readiness) || 0),
+      monetization:
+        (ideaDims.monetization ?? 0) - (Number(benchDims.monetization) || 0),
+      founder: (ideaDims.founder ?? 0) - (Number(benchDims.founder) || 0),
+    });
+
+    const rawCustom = Array.isArray((project as any).customBenchmarks)
+      ? (project as any).customBenchmarks
+      : [];
+    const customBenchmarks = rawCustom.slice(0, 10).map((b: any) => ({
+      id: b.id,
+      name: b.name,
+      categoryTag: b.categoryTag || 'Custom Comparison',
+      totalPercent: b.totalPercent,
+      dims: b.dims,
+      gapsVsIdea: mapGaps(b.dims),
+      notes: clip(b.notes, 240),
+    }));
+
+    if (!this.methodologyService) {
+      return {
+        response: {
+          projectGroup: null,
+          inferredSectors: [],
+          totalPlatformBenchmarks: 0,
+          benchmarks: [],
+          customBenchmarks,
+          note: 'Benchmarks are real-world reference points from other early-stage ventures, not evidence that this idea is validated.',
+        },
+        summary: `${customBenchmarks.length} custom benchmark(s)`,
+      };
+    }
+
+    const matched = await this.methodologyService.getMatchedBenchmarksForProject(
+      projectId,
+      ctx.userId,
+    );
+    const query = str(args.query).toLowerCase();
+    const pool = query
+      ? (matched.allRanked || [])
+          .filter((b) =>
+            `${b.name} ${b.categoryTag || ''} ${b.notes || ''} ${b.group}`
+              .toLowerCase()
+              .includes(query),
+          )
+          .slice(0, 5)
+      : (matched.recommended || []).slice(0, 4);
+
+    const benchmarks = pool.map((b) => ({
+      slug: b.slug || b.id,
+      name: b.name,
+      group: b.group,
+      categoryTag: b.categoryTag,
+      totalPercent: b.totalPercent,
+      matchScore: b.matchScore,
+      matchReasons: b.matchReasons,
+      notes: clip(b.notes, 240),
+      dims: b.dims,
+      gapsVsIdea: mapGaps(b.dims as unknown as Record<string, number>),
+    }));
+
+    return {
+      response: {
+        projectGroup: matched.projectGroup,
+        inferredSectors: matched.inferredSectors,
+        totalPlatformBenchmarks: matched.totalAvailable,
+        benchmarks,
+        customBenchmarks,
+        note: 'Benchmarks are real-world reference points from other early-stage ventures, not evidence that this idea is validated. Negative gapsVsIdea values show where this idea currently trails the benchmark.',
+      },
+      summary: `${benchmarks.length} matched benchmark(s) (${matched.projectGroup})`,
     };
   }
 
@@ -1200,6 +1345,43 @@ ${clarityRubricText()}`,
     };
     ctx.ideaDraftChanged = true;
 
+    let topMatchedBenchmark: Record<string, unknown> | null = null;
+    if (this.methodologyService) {
+      try {
+        const allBenchmarks = await this.methodologyService.listBenchmarks();
+        const matchRes = rankBenchmarksForIdea(
+          {
+            title,
+            shortSummary: oneLiner,
+            category,
+            stage,
+            brief: {
+              rawDescription: facts.idea,
+              problemStatement: facts.problem,
+              targetAudience: facts.customer,
+              valueProposition,
+              existingAlternatives: facts.alternatives,
+              revenueHypothesis: facts.business_model,
+            },
+          },
+          allBenchmarks,
+        );
+        const top = matchRes?.recommended?.[0];
+        if (top) {
+          topMatchedBenchmark = {
+            name: top.name,
+            group: top.group,
+            categoryTag: top.categoryTag,
+            totalPercent: top.totalPercent,
+            matchScore: top.matchScore,
+            matchReasons: top.matchReasons,
+          };
+        }
+      } catch {
+        // non-fatal preview enrichment
+      }
+    }
+
     return {
       response: {
         ...this.addProposal(ctx, card),
@@ -1208,6 +1390,7 @@ ${clarityRubricText()}`,
         dimensions: scored.dimensions,
         strongest: scored.strongest,
         weakest: scored.weakest,
+        ...(topMatchedBenchmark ? { topMatchedBenchmark } : {}),
         reminder:
           'Tell the founder the score and verdict from these numbers, the strongest and weakest dimension, and that Create Workspace sets it up and opens their dashboard. Scores are self-assessed, not evidence.',
       },
@@ -1236,9 +1419,40 @@ ${clarityRubricText()}`,
           .exec(),
       ]);
       const scorecard = computeProjectScorecard(project.scorecard);
+      let benchmarkLine: string | null = null;
+      if (this.methodologyService) {
+        try {
+          const matched =
+            await this.methodologyService.getMatchedBenchmarksForProject(
+              projectId,
+              userId,
+            );
+          const top = matched?.recommended?.[0];
+          if (top) {
+            benchmarkLine = `Closest matched benchmark: "${top.name}" (${top.group === 'it' ? 'IT' : 'Non-IT'}, ${top.categoryTag || 'General'}, ${top.totalPercent}%, ${top.matchScore}% idea match)`;
+          }
+        } catch {
+          // non-fatal snapshot enrichment
+        }
+      }
+      const customBenchmarksList = Array.isArray(
+        (project as any).customBenchmarks,
+      )
+        ? (project as any).customBenchmarks
+        : [];
+      const customLine =
+        customBenchmarksList.length > 0
+          ? `Founder custom comparisons: ${customBenchmarksList
+              .slice(0, 3)
+              .map((b: any) => `${b.name} (${b.totalPercent}%)`)
+              .join(', ')}`
+          : null;
+
       const lines = [
         `Workspace: "${project.title}" (projectId: ${String(project._id)}; ${project.category}, stage ${project.stage})`,
         `IdeaEvidence Framework score: ${scorecard.totalPercent}% (${getClarityVerdict(scorecard.totalPercent)}), ${scorecard.verifiedPercent}% marked verified; ${verifiedCount} verified evidence record(s).`,
+        ...(benchmarkLine ? [benchmarkLine] : []),
+        ...(customLine ? [customLine] : []),
         `Problem: ${clip(brief.problemStatement, 240) || 'not defined yet'}`,
         `Target audience: ${clip(brief.targetAudience, 200) || 'not defined yet'}`,
         `Value proposition: ${clip(brief.valueProposition, 200) || 'not defined yet'}`,
